@@ -10,6 +10,8 @@ package app.morphe.patches.music.interaction.sonos
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.patch
+import app.morphe.patches.music.misc.audiosink.AudioSinkSetVolumeFingerprint
+import app.morphe.patches.music.misc.audiosink.audioSinkHookPatch
 import app.morphe.patches.music.misc.extension.sharedExtensionPatch
 import app.morphe.patches.music.misc.mediasession.addSetMetadataHook
 import app.morphe.patches.music.misc.mediasession.mediaSessionHookPatch
@@ -32,7 +34,9 @@ val sonosCastPatch = patch(
     dependsOn(
         sharedExtensionPatch,
         settingsPatch,
-        mediaSessionHookPatch
+        mediaSessionHookPatch,
+        // Copies the decoded audio to SonosCastPatch.onAudioWritten.
+        audioSinkHookPatch
     )
 
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC)
@@ -70,7 +74,6 @@ val sonosCastPatch = patch(
         )
 
         // Keep the phone muted while connected.
-        // Before the write hook, which changes the call the class fingerprint matches.
         AudioSinkSetVolumeFingerprint.let {
             val index = it.instructionMatches.first().index
 
@@ -78,17 +81,6 @@ val sonosCastPatch = patch(
                 index,
                 "invoke-static { ${it.method.fiveRegisters(index)} }, " +
                         "$EXTENSION_CLASS->setVolume(Landroid/media/AudioTrack;F)I"
-            )
-        }
-
-        // Copy the decoded audio to the stream while connected.
-        AudioSinkWriteFingerprint.let {
-            val index = it.instructionMatches.first().index
-
-            it.method.replaceInstruction(
-                index,
-                "invoke-static { ${it.method.fiveRegisters(index)} }, " +
-                        "$EXTENSION_CLASS->writeAudio(Landroid/media/AudioTrack;Ljava/nio/ByteBuffer;II)I"
             )
         }
 

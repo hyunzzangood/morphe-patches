@@ -71,26 +71,19 @@ public final class SonosCastPatch {
     }
 
     /**
-     * Injection point. Replaces the AudioTrack write of the ExoPlayer audio sink.
+     * Called by {@link app.morphe.extension.music.patches.AudioSinkHookPatch} after the ExoPlayer
+     * audio sink wrote audio to the AudioTrack.
+     *
+     * @param audio The written audio. Owned by the caller, so it is read and not kept.
      */
-    public static int writeAudio(AudioTrack track, ByteBuffer buffer, int sizeInBytes, int writeMode) {
-        if (!SonosCastManager.isConnected()) {
-            return track.write(buffer, sizeInBytes, writeMode);
-        }
+    public static void onAudioWritten(AudioTrack track, ByteBuffer audio) {
+        if (!SonosCastManager.isConnected()) return;
 
-        final int position = buffer.position();
-        final int written = track.write(buffer, sizeInBytes, writeMode);
-        if (written > 0) {
-            try {
-                ByteBuffer audio = buffer.duplicate();
-                audio.position(position);
-                audio.limit(position + written);
-                SonosCastManager.onAudioWritten(track, audio);
-            } catch (Exception ex) {
-                Logger.printException(() -> "writeAudio failure", ex);
-            }
+        try {
+            SonosCastManager.onAudioWritten(track, audio);
+        } catch (Exception ex) {
+            Logger.printException(() -> "onAudioWritten failure", ex);
         }
-        return written;
     }
 
     /**

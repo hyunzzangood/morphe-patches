@@ -55,36 +55,5 @@ internal object MediaRouteButtonControllerUpdateFingerprint : Fingerprint(
     )
 )
 
-/**
- * The method of the ExoPlayer audio sink that writes the decoded audio to the AudioTrack.
- * It is the only caller of this AudioTrack.write overload in the app.
- */
-internal object AudioSinkWriteFingerprint : Fingerprint(
-    returnType = "V",
-    parameters = listOf(),
-    filters = listOf(
-        methodCall(
-            definingClass = "Landroid/media/AudioTrack;",
-            name = "write",
-            parameters = listOf("Ljava/nio/ByteBuffer;", "I", "I"),
-            returnType = "I"
-        )
-    )
-)
-
-/**
- * The method of the same audio sink that applies the player volume to the AudioTrack.
- */
-internal object AudioSinkSetVolumeFingerprint : Fingerprint(
-    classFingerprint = AudioSinkWriteFingerprint,
-    returnType = "V",
-    parameters = listOf(),
-    filters = listOf(
-        methodCall(
-            definingClass = "Landroid/media/AudioTrack;",
-            name = "setVolume",
-            parameters = listOf("F"),
-            returnType = "I"
-        )
-    )
-)
+// The audio sink fingerprints moved to app.morphe.patches.music.misc.audiosink,
+// so the AudioTrack write hook can be shared with other patches.

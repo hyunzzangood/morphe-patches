@@ -281,6 +281,12 @@ Pausing crossfade to watch a music video can leave some videos black. Pausing cr
     <string name="morphe_music_crossfade_about_credit_title">Credit</string>
     <string name="morphe_music_crossfade_about_credit_summary">Crossfade feature by VazerOG</string>
 
+    <!-- interaction.automix.autoMixPatch -->
+    <string name="morphe_music_automix_meter_title">AutoMix audio meter</string>
+    <string name="morphe_music_automix_meter_summary">"Measures the loudness of the playing audio and writes it to the debug log
+
+Shows the audio format when a player starts. For testing AutoMix"</string>
+
     <!-- interaction.remember.repeatstate.rememberRepeatStatePatch-->
     <string name="morphe_music_remember_repeat_state_title">Remember repeat state</string>
 
