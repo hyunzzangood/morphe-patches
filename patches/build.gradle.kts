@@ -17,6 +17,9 @@ patches {
 // Separate configuration so gson is available at runtime for the
 // generatePatchesList task but never bundled into the APK.
 val patchListGeneratorClasspath = configurations.create("patchListGeneratorClasspath")
+// The ONNX Runtime Android archive, only for its native libraries. The AutoMix patch copies them
+// into the APK, the Java API is part of the music extension.
+val onnxRuntimeAar = configurations.create("onnxRuntimeAar") { isTransitive = false }
 val jamApk = providers.gradleProperty("jamApk")
 val jamOutput = providers.gradleProperty("jamOutput")
 
@@ -50,6 +53,8 @@ dependencies {
     implementation(libs.morphe.patches.library)
 
     patchListGeneratorClasspath(libs.gson)
+
+    onnxRuntimeAar(variantOf(libs.onnxruntime.android) { artifactType("aar") })
 
     // Android API stubs defined here.
     compileOnly(project(":patches:stub"))
@@ -119,6 +124,12 @@ tasks {
         }
         from(rootProject.layout.projectDirectory.dir("native/wireguard/licenses")) {
             into("wireguard/licenses/dependencies")
+        }
+        // jni/<abi>/libonnxruntime*.so -> automix/onnxruntime/<abi>/
+        from(project.provider { onnxRuntimeAar.files.map { project.zipTree(it) } }) {
+            include("jni/arm64-v8a/*.so", "jni/x86_64/*.so")
+            eachFile { path = "automix/onnxruntime/" + relativePath.segments.drop(1).joinToString("/") }
+            includeEmptyDirs = false
         }
         doLast {
             val licenses = destinationDir.resolve("wireguard/licenses")

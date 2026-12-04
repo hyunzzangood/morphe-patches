@@ -189,6 +189,7 @@ public class Settings extends SharedYouTubeSettings {
     public static final BooleanSetting AUTOMIX_DJ_TRANSITIONS = new BooleanSetting("morphe_music_automix_dj_transitions", TRUE, true, parent(CROSSFADE_ENABLED));
     public static final BooleanSetting AUTOMIX_PREANALYZE =new BooleanSetting("morphe_music_automix_preanalyze", TRUE, true, parent(CROSSFADE_ENABLED));
     public static final BooleanSetting AUTOMIX_PREANALYZE_MOBILE_DATA = new BooleanSetting("morphe_music_automix_preanalyze_mobile_data", FALSE, parent(AUTOMIX_PREANALYZE));
+    public static final BooleanSetting AUTOMIX_STEM_TEST = new BooleanSetting("morphe_music_automix_stem_test", FALSE, true);
     public static final BooleanSetting AUTOMIX_METER = new BooleanSetting("morphe_music_automix_meter", FALSE, true);
 
     // Miscellaneous

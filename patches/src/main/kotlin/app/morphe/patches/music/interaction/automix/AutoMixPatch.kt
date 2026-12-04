@@ -51,8 +51,14 @@ val autoMixPatch = patch(
             SwitchPreference("morphe_music_automix_tempo_match", summary = true),
             SwitchPreference("morphe_music_automix_preanalyze", summary = true),
             SwitchPreference("morphe_music_automix_preanalyze_mobile_data", summary = true),
-            SwitchPreference("morphe_music_automix_meter", summary = true)
+            SwitchPreference("morphe_music_automix_meter", summary = true),
+            SwitchPreference("morphe_music_automix_stem_test", summary = true)
         )
+
+        // Optional: without it the stem separation test reports that the runtime is missing.
+        runCatching { installStemRuntime() }.onFailure {
+            Logger.getLogger(this::class.java.name).warning("AutoMix: stem runtime not installed: ${it.message}")
+        }
 
         // Optional: without it songs are only learned while they play.
         runCatching {

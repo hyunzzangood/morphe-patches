@@ -373,6 +373,10 @@ Works when the next song was analyzed ahead or played to its end before, and the
 Uses about 1 to 2 MB of data per song"</string>
     <string name="morphe_music_automix_preanalyze_mobile_data_title">Analyze ahead on mobile data</string>
     <string name="morphe_music_automix_preanalyze_mobile_data_summary">Also analyzes ahead on metered networks, not only on Wi-Fi</string>
+    <string name="morphe_music_automix_stem_test_title">AutoMix stem separation test</string>
+    <string name="morphe_music_automix_stem_test_summary">"Separates the first 30 seconds of the next song into vocals, drums, bass and other with an AI model on the phone, shows how long it took and how much memory it used, and saves the stems to Music/MorpheAutoMix
+
+Downloads the model once on Wi-Fi (304 MB). Uses a lot of memory and battery while it runs"</string>
     <string name="morphe_music_automix_meter_title">AutoMix audio meter</string>
     <string name="morphe_music_automix_meter_summary">"Shows the audio format and AutoMix decisions as toasts, and writes the loudness to the debug log
 

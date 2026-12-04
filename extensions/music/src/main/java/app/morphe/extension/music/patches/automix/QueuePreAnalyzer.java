@@ -201,7 +201,10 @@ public final class QueuePreAnalyzer {
     }
 
     private static boolean networkAllowed() {
-        if (Settings.AUTOMIX_PREANALYZE_MOBILE_DATA.get()) return true;
+        return Settings.AUTOMIX_PREANALYZE_MOBILE_DATA.get() || isUnmetered();
+    }
+
+    private static boolean isUnmetered() {
         final Context context = Utils.getContext();
         final ConnectivityManager manager = context == null ? null
                 : (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -210,7 +213,8 @@ public final class QueuePreAnalyzer {
 
     private static void analyze(String videoId, boolean verbose) {
         final SongFeatures known = FeatureCache.get(videoId);
-        if (known != null && known.decoded && known.bpm > 0 && known.downbeatMs >= 0) return;
+        final boolean stemTest = Settings.AUTOMIX_STEM_TEST.get() && !StemSeparationTest.hasRun();
+        if (!stemTest && known != null && known.decoded && known.bpm > 0 && known.downbeatMs >= 0) return;
         if (!networkAllowed()) {
             // Tried again on the next queue update, maybe on Wi-Fi.
             attempted.remove(videoId);
@@ -229,7 +233,8 @@ public final class QueuePreAnalyzer {
                 return;
             }
             final PlayerResponse response = PlayerResponse.parseFrom(stream.streamingData());
-            final Format format = pickFormat(response.getStreamingData().getAdaptiveFormatsList());
+            // The stem test listens to the result, so it separates the best audio.
+            final Format format = pickFormat(response.getStreamingData().getAdaptiveFormatsList(), stemTest);
             if (format == null) {
                 Logger.printInfo(() -> "AutoMix pre-analysis: no audio url for " + videoId);
                 return;
@@ -264,6 +269,7 @@ public final class QueuePreAnalyzer {
             if (verbose) {
                 Utils.runOnMainThread(() -> Utils.showToastShort("AutoMix: pre-analyzed next song, " + features));
             }
+            if (stemTest) StemSeparationTest.runOnce(file, videoId, isUnmetered());
         } catch (Exception ex) {
             Logger.printInfo(() -> "AutoMix pre-analysis failure: " + videoId, ex);
         } finally {
@@ -277,13 +283,14 @@ public final class QueuePreAnalyzer {
      * The smallest audio format that is still good enough to analyze.
      */
     @Nullable
-    private static Format pickFormat(List<Format> formats) {
+    private static Format pickFormat(List<Format> formats, boolean best) {
         final List<Format> audio = new ArrayList<>();
         for (Format format : formats) {
             if (format.getMimeType().startsWith("audio/") && !format.getUrl().isEmpty()) audio.add(format);
         }
         if (audio.isEmpty()) return null;
         audio.sort(Comparator.comparingInt(Format::getBitrate));
+        if (best) return audio.get(audio.size() - 1);
         for (Format format : audio) {
             if (format.getBitrate() >= MIN_BITRATE) return format;
         }

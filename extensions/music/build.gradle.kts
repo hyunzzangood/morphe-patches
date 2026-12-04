@@ -13,6 +13,8 @@ dependencies {
     compileOnly(project(":extensions:youtube:stub"))
     compileOnly(libs.annotation)
     compileOnly(libs.protobuf.javalite)
+    // AutoMix stem separation. Its native libraries are copied into the APK by the AutoMix patch.
+    implementation(libs.onnxruntime.android)
 }
 
 configure<ApplicationExtension> {

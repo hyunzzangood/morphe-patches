@@ -7,6 +7,7 @@ androidx-javascriptengine = "1.1.1"
 annotation = "1.11.0"
 collections4 = "4.6.0"
 gson = "2.15.0"
+onnxruntime = "1.32.0"
 guava = "33.6.0-jre"
 hiddenapi = "6.1"
 json = "20240303"
@@ -25,6 +26,7 @@ androidx-javascriptengine = { module = "androidx.javascriptengine:javascriptengi
 annotation = { module = "androidx.annotation:annotation", version.ref = "annotation" }
 collections4 = { module = "org.apache.commons:commons-collections4", version.ref = "collections4" }
 gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
 guava = { module = "com.google.guava:guava", version.ref = "guava" }
 hiddenapi = { module = "org.lsposed.hiddenapibypass:hiddenapibypass", version.ref = "hiddenapi" }
 json = { module = "org.json:json", version.ref = "json" }
