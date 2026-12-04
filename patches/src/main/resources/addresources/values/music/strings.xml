@@ -351,6 +351,10 @@ SABR playback (Spoof video streams turned off)"</string>
     <string name="morphe_music_crossfade_about_credit_summary">Crossfade feature by VazerOG</string>
 
     <!-- interaction.automix.autoMixPatch -->
+    <string name="morphe_music_automix_dj_transitions_title">AutoMix DJ transitions</string>
+    <string name="morphe_music_automix_dj_transitions_summary">"Mixes like a DJ when both songs were analyzed: the next song comes in on a phrase of the current one with its bars lined up, over 4 to 16 bars, while a three band EQ swaps highs, mids and bass
+
+Shorter blends for songs whose keys clash. Needs Crossfade and the analysis ahead"</string>
     <string name="morphe_music_automix_smart_crossfade_title">AutoMix smart crossfade</string>
     <string name="morphe_music_automix_smart_crossfade_summary">"Starts the crossfade at the outro or the trailing silence of a song, with a blend length that fits it
 

@@ -45,8 +45,21 @@ public final class PcmFeed {
     private double blockSumOfSquares;
     private int hopFrames;
     private double hopSumOfSquares;
+    private double hopFullSumOfSquares;
     private double lowPass;
+    private double lowEnvelope;
+    private double fullEnvelope;
+    private final double envelopeCoefficient;
+    private double highSplit;
+    private final double highSplitCoefficient;
     private double previousHopDb = -180.0;
+    private double previousFullHopDb = -180.0;
+
+    /**
+     * Receives the mono audio for the key, if set.
+     */
+    @Nullable
+    public KeyAnalyzer keyAnalyzer;
 
     /**
      * Largest sample magnitude since it was last reset by the caller.
@@ -59,6 +72,9 @@ public final class PcmFeed {
         this.framesPerBlock = (int) Math.max(1, (long) this.sampleRate * BLOCK_MS / 1000);
         this.framesPerHop = (int) Math.max(1, (long) this.sampleRate * HOP_MS / 1000);
         this.lowPassCoefficient = 1 - Math.exp(-2 * Math.PI * ONSET_LOW_PASS_HZ / this.sampleRate);
+        this.highSplitCoefficient = 1 - Math.exp(-2 * Math.PI * 1500.0 / this.sampleRate);
+        // 10 ms time constant.
+        this.envelopeCoefficient = 1 - Math.exp(-1.0 / (this.sampleRate * 0.010));
     }
 
     public static boolean isSupported(int encoding) {
@@ -99,15 +115,29 @@ public final class PcmFeed {
             if (listener != null) listener.onBlock(power);
         }
 
-        // Kick and bass carry the beat in most music.
+        if (keyAnalyzer != null) keyAnalyzer.add(mono);
+
+        // Kick and bass carry the beat in most music. The full band also has the snares,
+        // claps and chord changes that tell the beats of a bar apart.
+        // The squared signal is smoothed first: the power of a bass note ripples at twice its
+        // frequency, close to the hop rate, which would otherwise look like onsets.
         lowPass += lowPassCoefficient * (mono - lowPass);
-        hopSumOfSquares += lowPass * lowPass;
+        lowEnvelope += envelopeCoefficient * (lowPass * lowPass - lowEnvelope);
+        // Snares, claps and hats, without the kick that dominates the power of the full band.
+        highSplit += highSplitCoefficient * (mono - highSplit);
+        final double high = mono - highSplit;
+        fullEnvelope += envelopeCoefficient * (high * high - fullEnvelope);
+        hopSumOfSquares += lowEnvelope;
+        hopFullSumOfSquares += fullEnvelope;
         if (++hopFrames >= framesPerHop) {
             final double hopDb = toDb(hopSumOfSquares / hopFrames);
+            final double fullHopDb = toDb(hopFullSumOfSquares / hopFrames);
             hopFrames = 0;
             hopSumOfSquares = 0;
-            song.addOnset(Math.max(0, hopDb - previousHopDb));
+            hopFullSumOfSquares = 0;
+            song.addOnset(Math.max(0, hopDb - previousHopDb), Math.max(0, fullHopDb - previousFullHopDb));
             previousHopDb = hopDb;
+            previousFullHopDb = fullHopDb;
         }
     }
 }

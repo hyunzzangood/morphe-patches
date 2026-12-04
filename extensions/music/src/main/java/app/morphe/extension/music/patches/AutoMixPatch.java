@@ -25,12 +25,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import app.morphe.extension.music.patches.automix.DjPlan;
 import app.morphe.extension.music.patches.automix.FeatureCache;
 import app.morphe.extension.music.patches.automix.PcmFeed;
 import app.morphe.extension.music.patches.automix.QueuePreAnalyzer;
 import app.morphe.extension.music.patches.automix.SongAnalysis;
 import app.morphe.extension.music.patches.automix.SongFeatures;
 import app.morphe.extension.music.patches.automix.TempoMatcher;
+import app.morphe.extension.music.patches.automix.ThreeBandEq;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
@@ -55,6 +57,15 @@ public final class AutoMixPatch {
     private static final boolean BASS_SWAP_ENABLED = Settings.AUTOMIX_BASS_SWAP.get();
     private static final boolean TEMPO_MATCH_ENABLED = Settings.AUTOMIX_TEMPO_MATCH.get();
     private static final boolean PREANALYZE_ENABLED = Settings.AUTOMIX_PREANALYZE.get();
+    private static final boolean DJ_ENABLED = Settings.AUTOMIX_DJ_TRANSITIONS.get();
+    /**
+     * A DJ transition is planned this close to the end of the song.
+     */
+    private static final long DJ_PLAN_WINDOW_MS = 75_000;
+    /**
+     * Time the next song gets to load before its planned start.
+     */
+    private static final long DJ_LOAD_LEAD_MS = 6_000;
     /**
      * Bass swap needs the track tracking of the analysis to tell the outgoing track apart.
      */
@@ -93,10 +104,6 @@ public final class AutoMixPatch {
     private static final long SMART_FADE_EXPIRY_MS = 30_000;
 
     /**
-     * Corner of the low shelf that carries kick and bass.
-     */
-    private static final double BASS_SWAP_CORNER_HZ = 150.0;
-    /**
      * How far the bass of a track is lowered while it is swapped out.
      */
     private static final double BASS_SWAP_CUT_DB = -24.0;
@@ -115,7 +122,7 @@ public final class AutoMixPatch {
      * Keyed by AudioTrack, since the players of a crossfade can share an audio session.
      */
     private static final Map<AudioTrack, Meter> meters = new ConcurrentHashMap<>();
-    private static final Map<AudioTrack, BassSwapWriter> bassSwapWriters = new ConcurrentHashMap<>();
+    private static final Map<AudioTrack, EqWriter> bassSwapWriters = new ConcurrentHashMap<>();
     private static final ExecutorService learner = Executors.newSingleThreadExecutor();
 
     /**
@@ -151,6 +158,17 @@ public final class AutoMixPatch {
     private static volatile long crossfadeStartMs;
     private static volatile long crossfadeDurationMs;
     private static volatile long crossfadeLoadMs;
+
+    /**
+     * The DJ transition planned for the end of the current song, its key, and whether
+     * its crossfade was triggered and started.
+     */
+    @Nullable
+    private static volatile DjPlan djPlan;
+    @Nullable
+    private static String djPlanKey;
+    private static volatile boolean djPlanArmed;
+    private static volatile long djStartMs;
 
     private AutoMixPatch() {
     }
@@ -237,6 +255,19 @@ public final class AutoMixPatch {
     public static void onCrossfadeStarted(long durationMs) {
         crossfadeDurationMs = Math.max(1, durationMs);
         crossfadeStartMs = SystemClock.uptimeMillis();
+
+        final DjPlan plan = djPlan;
+        if (djPlanArmed && plan != null) {
+            djStartMs = crossfadeStartMs;
+            final AudioTrack outgoingTrack = crossfadeOutgoingTrack;
+            final boolean locked = outgoingTrack != null && TempoMatcher.startBars(outgoingTrack,
+                    plan.outgoing.bpm, plan.outgoing.downbeatMs,
+                    plan.incoming.bpm, plan.incoming.downbeatMs,
+                    plan.prerollMs + Math.round(plan.bars * plan.barMs / 4),
+                    tempoCrossfade, METER_ENABLED);
+            Logger.printInfo(() -> "AutoMix: DJ mix started, bars locked=" + locked);
+            return;
+        }
         if (TEMPO_MATCH_ENABLED) startTempoMatch();
     }
 
@@ -357,7 +388,8 @@ public final class AutoMixPatch {
 
     @Nullable
     private static SongFeatures learnedFeatures(String videoId, long durationMs) {
-        if (!videoId.equals(cachedVideoId)) {
+        // Analysis ahead of time can store the features after the first look.
+        if (!videoId.equals(cachedVideoId) || cachedFeatures == null || !cachedFeatures.decoded) {
             cachedVideoId = videoId;
             cachedFeatures = FeatureCache.get(videoId);
         }
@@ -385,9 +417,26 @@ public final class AutoMixPatch {
         if (remaining <= 0) return 0;
         final long userFade = Settings.CROSSFADE_DURATION.get().milliseconds;
 
+        final SongFeatures learned = learnedFeatures(videoId, durationMs);
+
+        // A planned DJ transition decides alone.
+        if (DJ_ENABLED && remaining <= DJ_PLAN_WINDOW_MS) {
+            final DjPlan plan = planDjTransition(videoId, learned, positionMs, durationMs);
+            if (plan != null) {
+                if (positionMs < plan.triggerAtMs) return 0;
+                djPlanArmed = true;
+                final long total = plan.totalMs();
+                smartFadeMs = total;
+                smartFadeSetAtMs = SystemClock.uptimeMillis();
+                final String message = "AutoMix: DJ mix, " + plan;
+                Logger.printInfo(() -> message);
+                if (METER_ENABLED) Utils.showToastShort(message);
+                return total;
+            }
+        }
+
         final String reason;
         final long fade;
-        final SongFeatures learned = learnedFeatures(videoId, durationMs);
         final boolean knowsEnding = learned != null && (learned.outroStartMs > 0 || learned.soundEndMs > 0);
         if (knowsEnding) {
             final long soundEnd = learned.soundEndMs > 0 ? learned.soundEndMs : durationMs;
@@ -431,6 +480,97 @@ public final class AutoMixPatch {
         if (METER_ENABLED) Utils.showToastShort(message);
 
         return fade;
+    }
+
+    /**
+     * Plans the transition to the next song of the queue, once per pair of songs.
+     */
+    @Nullable
+    private static DjPlan planDjTransition(String videoId, @Nullable SongFeatures current,
+                                           long positionMs, long durationMs) {
+        final String nextId = QueuePreAnalyzer.nextVideoId(videoId);
+        if (nextId == null) return null;
+        final String key = videoId + ">" + nextId;
+        final SongFeatures next = FeatureCache.get(nextId);
+        // Planned again once the next song is analyzed.
+        final String planKey = key + (next != null && next.decoded ? "+" : "-") + (current != null && current.decoded ? "+" : "-");
+        if (planKey.equals(djPlanKey)) return djPlan;
+        djPlanKey = planKey;
+
+        final String[] reason = new String[1];
+        final DjPlan plan = DjPlan.plan(videoId, current, nextId, next, positionMs, durationMs,
+                DJ_LOAD_LEAD_MS, reason);
+        djPlan = plan;
+        djPlanArmed = false;
+        if (plan == null) {
+            Logger.printInfo(() -> "AutoMix: no DJ mix, " + reason[0]);
+        } else {
+            Logger.printInfo(() -> "AutoMix: planned DJ mix " + plan + ", trigger at " + plan.triggerAtMs + "ms");
+        }
+        return plan;
+    }
+
+    /**
+     * Called by Crossfade before it skips its outgoing fade-out to the time the next song loads.
+     */
+    public static boolean isDjPlanArmed() {
+        return djPlanArmed && djPlan != null;
+    }
+
+    /**
+     * Called by Crossfade when the next song is ready to play.
+     *
+     * @return How long to hold it, so its first downbeat lands on the planned phrase,
+     * or -1 to start right away.
+     */
+    public static long prepareDjStart(long incomingPositionMs) {
+        final DjPlan plan = djPlan;
+        if (!djPlanArmed || plan == null) return -1;
+
+        String failure = null;
+        final AudioTrack outgoingTrack = crossfadeOutgoingTrack;
+        final Meter outgoingMeter = outgoingTrack == null ? null : meters.get(outgoingTrack);
+        if (!plan.incomingVideoId.equals(VideoInformation.getVideoId())) {
+            failure = "another song loaded";
+        } else if (outgoingMeter == null || !outgoingMeter.song.hasSongTimeline()) {
+            failure = "the song position is unknown";
+        }
+        if (failure != null) {
+            djPlanArmed = false;
+            djPlan = null;
+            final String message = "AutoMix: DJ mix dropped, " + failure;
+            Logger.printInfo(() -> message);
+            return -1;
+        }
+
+        final long outgoingPositionMs = (outgoingTrack.getPlaybackHeadPosition() & 0xFFFFFFFFL)
+                * 1000 / Math.max(1, outgoingTrack.getSampleRate());
+        final long delay = plan.startDelayMs(outgoingPositionMs, incomingPositionMs);
+        Logger.printInfo(() -> "AutoMix: holding the next song " + delay + "ms, outgoing at "
+                + outgoingPositionMs + "ms, mix point " + plan.mixPointMs + "ms");
+        return delay;
+    }
+
+    /**
+     * Called by Crossfade for the volume of the incoming player.
+     *
+     * @return The volume of the planned DJ mix, or NaN for the Crossfade curve.
+     */
+    public static float getDjIncomingVolume() {
+        final DjPlan plan = djPlan;
+        if (!djPlanArmed || plan == null || djStartMs == 0) return Float.NaN;
+        return plan.incomingVolume(plan.progress(SystemClock.uptimeMillis() - djStartMs));
+    }
+
+    /**
+     * Called by Crossfade for the volume of the outgoing player.
+     *
+     * @return The volume of the planned DJ mix, or NaN for the Crossfade curve.
+     */
+    public static float getDjOutgoingVolume() {
+        final DjPlan plan = djPlan;
+        if (!djPlanArmed || plan == null || djStartMs == 0) return Float.NaN;
+        return plan.outgoingVolume(plan.progress(SystemClock.uptimeMillis() - djStartMs));
     }
 
     /**
@@ -484,6 +624,10 @@ public final class AutoMixPatch {
         smartFadeMs = 0;
         crossfadeStartMs = 0;
         crossfadeOutgoingTrack = null;
+        djPlan = null;
+        djPlanKey = null;
+        djPlanArmed = false;
+        djStartMs = 0;
     }
 
     /**
@@ -495,7 +639,7 @@ public final class AutoMixPatch {
         if (!BASS_SWAP_ENABLED) return false;
         if (crossfadeOutgoingTrack != null) return true;
         // Finishes writing audio that was already filtered.
-        BassSwapWriter writer = bassSwapWriters.get(track);
+        EqWriter writer = bassSwapWriters.get(track);
         return writer != null && writer.hasPending();
     }
 
@@ -506,30 +650,55 @@ public final class AutoMixPatch {
      */
     public static int writeWithBassSwap(AudioTrack track, ByteBuffer buffer, int sizeInBytes, int writeMode) {
         try {
-            BassSwapWriter writer = bassSwapWriters.get(track);
+            EqWriter writer = bassSwapWriters.get(track);
             if (writer == null) {
                 if (bassSwapWriters.size() >= 4) bassSwapWriters.clear();
-                writer = new BassSwapWriter(track);
+                writer = new EqWriter(track);
                 bassSwapWriters.put(track, writer);
             }
-            return writer.write(buffer, sizeInBytes, writeMode, bassGainDb(track));
+            return writer.write(buffer, sizeInBytes, writeMode, eqGainsDb(track));
         } catch (Exception ex) {
             Logger.printInfo(() -> "AutoMix bass swap failure", ex);
             return track.write(buffer, sizeInBytes, writeMode);
         }
     }
 
+    private static final double[] FLAT = {0, 0, 0};
+
     /**
-     * Gain of the low shelf for the track, 0 dB outside of a crossfade.
+     * Low, mid and high gain for the track: the schedule of a DJ mix, the bass swap of a
+     * crossfade, or flat.
      */
-    private static double bassGainDb(AudioTrack track) {
+    private static double[] eqGainsDb(AudioTrack track) {
         final AudioTrack outgoing = crossfadeOutgoingTrack;
-        if (outgoing == null) return 0;
-        if (SystemClock.uptimeMillis() - crossfadeLoadMs > BASS_SWAP_EXPIRY_MS) {
+        if (outgoing == null) return FLAT;
+        if (SystemClock.uptimeMillis() - crossfadeLoadMs > BASS_SWAP_EXPIRY_MS + djHoldAllowanceMs()) {
             crossfadeOutgoingTrack = null;
-            return 0;
+            return FLAT;
         }
 
+        final DjPlan plan = djPlan;
+        if (djPlanArmed && plan != null) {
+            final long start = djStartMs;
+            // Held before its start: the incoming song is silent, the outgoing plays on.
+            final double progress = start == 0 ? -1 : plan.progress(SystemClock.uptimeMillis() - start);
+            return plan.eqGainsDb(track == outgoing, progress);
+        }
+        return new double[]{bassGainDb(track, outgoing), 0, 0};
+    }
+
+    /**
+     * A DJ mix holds the next song before it starts and blends for up to 40 seconds.
+     */
+    private static long djHoldAllowanceMs() {
+        final DjPlan plan = djPlan;
+        return djPlanArmed && plan != null ? plan.totalMs() + DJ_LOAD_LEAD_MS : 0;
+    }
+
+    /**
+     * Gain of the low shelf for the track in a crossfade without a DJ plan.
+     */
+    private static double bassGainDb(AudioTrack track, AudioTrack outgoing) {
         final long start = crossfadeStartMs;
         // The incoming track can play before its fade-in starts, it is silent then.
         final double t = start == 0 ? 0
@@ -547,56 +716,51 @@ public final class AutoMixPatch {
     }
 
     /**
-     * Filters the audio of one AudioTrack through a low shelf and writes the filtered copy.
+     * Filters the audio of one AudioTrack through the three band EQ and writes the filtered copy.
      * Only used on that track's playback thread.
      * <p>
      * The audio sink writes without blocking and passes the unwritten rest of the same buffer
      * again, so the filtered copy of that rest is kept and written then. Filtering it a second
      * time would run the filter state over the same samples twice.
      */
-    private static final class BassSwapWriter {
+    private static final class EqWriter {
         final AudioTrack track;
         final int encoding;
         final int channels;
-        final double sampleRate;
         final boolean supported;
+        final ThreeBandEq eq;
 
-        /**
-         * Filter state per channel: x1, x2, y1, y2.
-         */
-        final double[][] state;
         ByteBuffer filtered = ByteBuffer.allocateDirect(0);
         ByteBuffer pendingSource;
         int pendingSourcePosition = -1;
 
-        BassSwapWriter(AudioTrack track) {
+        EqWriter(AudioTrack track) {
             this.track = track;
             this.encoding = track.getAudioFormat();
             this.channels = Math.max(1, track.getChannelCount());
-            this.sampleRate = track.getSampleRate();
-            this.supported = encoding == AudioFormat.ENCODING_PCM_16BIT
-                    || encoding == AudioFormat.ENCODING_PCM_FLOAT;
-            this.state = new double[channels][4];
+            this.supported = PcmFeed.isSupported(encoding);
+            this.eq = new ThreeBandEq(track.getSampleRate(), channels);
         }
 
         boolean hasPending() {
             return pendingSource != null && filtered.hasRemaining();
         }
 
-        int write(ByteBuffer buffer, int sizeInBytes, int writeMode, double gainDb) {
+        int write(ByteBuffer buffer, int sizeInBytes, int writeMode, double[] gainsDb) {
             final int position = buffer.position();
             final boolean continuesPending = buffer == pendingSource
                     && position == pendingSourcePosition
                     && filtered.remaining() == sizeInBytes;
 
             if (!continuesPending) {
-                // Nothing to do at 0 dB, and the filter state only matters while it changes the audio.
-                if (!supported || Math.abs(gainDb) < 0.05) {
+                eq.setGains(gainsDb);
+                // Nothing to do when flat, and the filter state only matters while it changes the audio.
+                if (!supported || eq.isFlat()) {
                     pendingSource = null;
-                    resetState();
+                    eq.reset();
                     return track.write(buffer, sizeInBytes, writeMode);
                 }
-                filter(buffer, position, sizeInBytes, gainDb);
+                filter(buffer, position, sizeInBytes);
                 pendingSource = buffer;
             }
 
@@ -609,31 +773,12 @@ public final class AutoMixPatch {
             return written;
         }
 
-        private void resetState() {
-            for (double[] channelState : state) {
-                java.util.Arrays.fill(channelState, 0);
-            }
-        }
-
-        private void filter(ByteBuffer source, int position, int size, double gainDb) {
+        private void filter(ByteBuffer source, int position, int size) {
             if (filtered.capacity() < size) {
                 filtered = ByteBuffer.allocateDirect(size).order(source.order());
             }
             filtered.clear();
             filtered.order(source.order());
-
-            // RBJ audio EQ cookbook low shelf, shelf slope 1.
-            final double a = Math.pow(10, gainDb / 40);
-            final double w0 = 2 * Math.PI * BASS_SWAP_CORNER_HZ / sampleRate;
-            final double cos = Math.cos(w0);
-            final double alpha = Math.sin(w0) / 2 * Math.sqrt(2);
-            final double sqrtA2Alpha = 2 * Math.sqrt(a) * alpha;
-            final double a0 = (a + 1) + (a - 1) * cos + sqrtA2Alpha;
-            final double b0 = a * ((a + 1) - (a - 1) * cos + sqrtA2Alpha) / a0;
-            final double b1 = 2 * a * ((a - 1) - (a + 1) * cos) / a0;
-            final double b2 = a * ((a + 1) - (a - 1) * cos - sqrtA2Alpha) / a0;
-            final double a1 = -2 * ((a - 1) + (a + 1) * cos) / a0;
-            final double a2 = ((a + 1) + (a - 1) * cos - sqrtA2Alpha) / a0;
 
             final boolean pcm16 = encoding == AudioFormat.ENCODING_PCM_16BIT;
             final int bytesPerSample = pcm16 ? 2 : 4;
@@ -641,13 +786,7 @@ public final class AutoMixPatch {
             int channel = 0;
             for (int i = position; i < end; i += bytesPerSample) {
                 final double x = pcm16 ? source.getShort(i) / 32768.0 : source.getFloat(i);
-                final double[] s = state[channel];
-                final double y = b0 * x + b1 * s[0] + b2 * s[1] - a1 * s[2] - a2 * s[3];
-                s[1] = s[0];
-                s[0] = x;
-                s[3] = s[2];
-                s[2] = y;
-
+                final double y = eq.process(x, channel);
                 if (pcm16) {
                     filtered.putShort((short) Math.max(-32768, Math.min(32767, Math.round(y * 32768.0))));
                 } else {

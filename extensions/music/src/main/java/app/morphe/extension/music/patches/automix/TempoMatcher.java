@@ -51,6 +51,7 @@ public final class TempoMatcher {
      */
     private static final double PHASE_GAIN = 0.25;
     private static final double MAX_NUDGE = 0.05;
+    private static final double CATCH_UP_NUDGE = 0.08;
     private static final long TICK_MS = 50;
     private static final long RESTORE_MS = 4_000;
     private static final long MAX_RUN_MS = 45_000;
@@ -65,6 +66,15 @@ public final class TempoMatcher {
     private final double inPeriodMs;
     private final double inBeatOffsetMs;
     private final double baseSpeed;
+    /**
+     * 1 to lock the beats, 4 to lock whole bars, from the downbeats.
+     */
+    private final int beatsPerCycle;
+    /**
+     * Wall time from the start during which the incoming track is still mostly filtered,
+     * so a stronger speed change to catch up is not heard.
+     */
+    private final long catchUpMs;
     private final Crossfade crossfade;
     private final boolean verbose;
     private final long startedMs = SystemClock.uptimeMillis();
@@ -81,8 +91,10 @@ public final class TempoMatcher {
 
     private TempoMatcher(AudioTrack outgoing, double outPeriodMs, double outBeatOffsetMs,
                          double inPeriodMs, double inBeatOffsetMs, double baseSpeed,
-                         Crossfade crossfade, boolean verbose) {
+                         int beatsPerCycle, long catchUpMs, Crossfade crossfade, boolean verbose) {
         this.outgoing = outgoing;
+        this.beatsPerCycle = beatsPerCycle;
+        this.catchUpMs = catchUpMs;
         this.outPeriodMs = outPeriodMs;
         this.outBeatOffsetMs = outBeatOffsetMs;
         this.inPeriodMs = inPeriodMs;
@@ -125,7 +137,29 @@ public final class TempoMatcher {
         active = new TempoMatcher(outgoing,
                 60_000.0 / outBpm * multiple[0], outBeatOffsetMs,
                 60_000.0 / inBpm, inBeatOffsetMs,
-                speed, crossfade, verbose);
+                speed, 1, 0, crossfade, verbose);
+        handler.post(active.tick);
+        return true;
+    }
+
+    /**
+     * Main thread. Starts matching that locks whole bars, for songs whose downbeats are known.
+     *
+     * @param catchUpMs How long after the start a stronger speed change is allowed.
+     * @return If the tempos are close enough to match at the same tempo, not a half or double one.
+     */
+    public static boolean startBars(AudioTrack outgoing, double outBpm, double outDownbeatMs,
+                                    double inBpm, double inDownbeatMs, long catchUpMs,
+                                    Crossfade crossfade, boolean verbose) {
+        stop();
+        final double[] multiple = new double[1];
+        final double speed = baseSpeed(outBpm, inBpm, multiple);
+        if (speed == 0 || multiple[0] != 1) return false;
+
+        active = new TempoMatcher(outgoing,
+                4 * 60_000.0 / outBpm, outDownbeatMs,
+                4 * 60_000.0 / inBpm, inDownbeatMs,
+                speed, 4, catchUpMs, crossfade, verbose);
         handler.post(active.tick);
         return true;
     }
@@ -212,7 +246,9 @@ public final class TempoMatcher {
                 if (error > 0.5) error -= 1;
                 if (error < -0.5) error += 1;
                 // A positive error means the incoming beat comes late, so it speeds up.
-                target = baseSpeed * (1 + Math.max(-MAX_NUDGE, Math.min(MAX_NUDGE, PHASE_GAIN * error)));
+                final double maxNudge = now - startedMs < catchUpMs ? CATCH_UP_NUDGE : MAX_NUDGE;
+                target = baseSpeed * (1 + Math.max(-maxNudge,
+                        Math.min(maxNudge, PHASE_GAIN * error * beatsPerCycle)));
             }
 
             if (Math.abs(target - speed) >= 0.0005) {
@@ -225,7 +261,7 @@ public final class TempoMatcher {
                 final double loggedError = error;
                 Logger.printInfo(() -> String.format(Locale.US,
                         "AutoMix tempo: speed=%.3f (base %.3f) phase error=%.2f beats%s",
-                        speed, baseSpeed, loggedError, restoreStartMs != 0 ? " restoring" : ""));
+                        speed, baseSpeed, loggedError * beatsPerCycle,restoreStartMs != 0 ? " restoring" : ""));
             }
             handler.postDelayed(tick, TICK_MS);
         } catch (Exception ex) {

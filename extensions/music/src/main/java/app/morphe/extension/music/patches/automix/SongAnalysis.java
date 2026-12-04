@@ -48,6 +48,12 @@ public final class SongAnalysis {
     private static final long OUTRO_MAX_MS = 60_000;
     private static final long TRAILING_SILENCE_MIN_MS = 1_000;
 
+    /**
+     * An intro is quieter than the song by more than this.
+     */
+    private static final double INTRO_DROP_DB = 4.0;
+    private static final long INTRO_MAX_MS = 90_000;
+
     private static final double MIN_BPM = 70;
     private static final double MAX_BPM = 180;
     private static final long BPM_SKIP_START_MS = 10_000;
@@ -93,11 +99,19 @@ public final class SongAnalysis {
     private float[] onsets = new float[16384];
     private int onsetCount;
 
+    private float[] fullOnsets = new float[16384];
+    private volatile int key = -1;
+    private volatile double keyConfidence;
+
     // Timeline, written on the main thread.
     public volatile String videoId = "";
     public volatile long durationMs;
     private volatile long timelineOffsetMs = UNSET;
     public volatile boolean timelineBroken;
+    /**
+     * Decoded ahead of time, so the analysis times are exact song positions.
+     */
+    private volatile boolean decoded;
 
     public SongAnalysis(boolean freshTrack) {
         this.freshTrack = freshTrack;
@@ -145,10 +159,22 @@ public final class SongAnalysis {
     /**
      * Playback thread. Onset strength of one hop of {@link #HOP_MS}.
      */
-    public void addOnset(double strength) {
+    public void addOnset(double lowStrength, double fullStrength) {
         if (onsetCount >= MAX_HOPS) return;
-        if (onsetCount == onsets.length) onsets = Arrays.copyOf(onsets, onsets.length * 2);
-        onsets[onsetCount++] = (float) strength;
+        if (onsetCount == onsets.length) {
+            onsets = Arrays.copyOf(onsets, onsets.length * 2);
+            fullOnsets = Arrays.copyOf(fullOnsets, onsets.length);
+        }
+        fullOnsets[onsetCount] = (float) fullStrength;
+        onsets[onsetCount++] = (float) lowStrength;
+    }
+
+    /**
+     * Any thread, before {@link #computeFeatures}. The key from the decoded audio.
+     */
+    public void setKey(int key, double confidence) {
+        this.key = key;
+        this.keyConfidence = confidence;
     }
 
     /**
@@ -245,6 +271,7 @@ public final class SongAnalysis {
             startHop += excess / 2;
             endHop -= excess - excess / 2;
         }
+        long downbeatMs = -1;
         if (endHop - startHop >= BPM_MIN_SPAN_MS / HOP_MS) {
             final double[] tempo = estimateTempo(onsets, startHop, endHop);
             if (tempo != null) {
@@ -253,11 +280,93 @@ public final class SongAnalysis {
                 final double periodMs = 60_000.0 / bpm;
                 final double firstBeatMs = (startHop + tempo[1]) * HOP_MS - offset;
                 beatOffsetMs = Math.round(((firstBeatMs % periodMs) + periodMs) % periodMs);
+
+                final int downbeat = estimateDownbeat(startHop + tempo[1], 60_000.0 / bpm / HOP_MS, startHop, endHop);
+                if (downbeat >= 0) {
+                    // The first downbeat at or after the sound starts, where the song's phrases begin.
+                    final double barMs = 4 * periodMs;
+                    final double anyDownbeatMs = downbeat * HOP_MS - offset;
+                    double first = anyDownbeatMs - Math.floor((anyDownbeatMs - soundStartMs) / barMs) * barMs;
+                    // A pickup before the first bar is closer to the sound start than a beat.
+                    if (first - soundStartMs > barMs - periodMs / 2) first -= barMs;
+                    downbeatMs = Math.max(0, Math.round(first));
+                }
+            }
+        }
+
+        // Quiet intro: the song reaches its own loudness only after it.
+        long introEndMs = -1;
+        for (int i = Math.max(0, firstLoud); i < blocks && i * BLOCK_MS < INTRO_MAX_MS + offset; i++) {
+            if (smoothedDb(i, blocks) >= songDb - INTRO_DROP_DB) {
+                introEndMs = Math.max(0, i * BLOCK_MS - offset);
+                break;
             }
         }
 
         return new SongFeatures(nowSec, durationMs, soundStartMs, soundEndMs, outroStartMs,
-                bpm, beatOffsetMs, confidence);
+                bpm, beatOffsetMs, confidence, downbeatMs, introEndMs, key, keyConfidence, decoded);
+    }
+
+    /**
+     * Which beat of the bar is the first.
+     * <p>
+     * Pop, hip-hop and dance music put the snare or clap on beats 2 and 4, the backbeat, which
+     * stands out in the full band. Of the other two beats, the first of the bar is where new
+     * sections start, so the loudness rises there, and the kick is usually the strongest.
+     *
+     * @param beatHop Hop of any beat.
+     * @return Hop of a downbeat, or -1.
+     */
+    private int estimateDownbeat(double beatHop, double periodHops, int startHop, int endHop) {
+        final double[] full = new double[4];
+        final double[] low = new double[4];
+        final double[] rise = new double[4];
+        final int hopsPerBlock = (int) (BLOCK_MS / HOP_MS);
+        final int riseBlocks = 10;
+
+        double first = beatHop - Math.floor((beatHop - startHop) / periodHops) * periodHops;
+        int index = 0;
+        for (double beat = first; beat < endHop; beat += periodHops, index++) {
+            final int hop = (int) Math.round(beat);
+            final int slot = index % 4;
+            full[slot] += peakAround(fullOnsets, hop, 3);
+            low[slot] += peakAround(onsets, hop, 3);
+            final int block = hop / hopsPerBlock;
+            if (block - riseBlocks >= 0 && block + riseBlocks < blockCount) {
+                rise[slot] += Math.max(0, meanDb(block, block + riseBlocks) - meanDb(block - riseBlocks, block));
+            }
+        }
+        if (index < 32) return -1;
+
+        // The backbeat pair has the strongest full band onsets.
+        final int candidateA, candidateB;
+        if (full[1] + full[3] >= full[0] + full[2]) {
+            candidateA = 0;
+            candidateB = 2;
+        } else {
+            candidateA = 1;
+            candidateB = 3;
+        }
+        final double scoreA = 2 * rise[candidateA] / (rise[candidateA] + rise[candidateB] + 1e-9)
+                + low[candidateA] / (low[candidateA] + low[candidateB] + 1e-9);
+        final double scoreB = 2 * rise[candidateB] / (rise[candidateA] + rise[candidateB] + 1e-9)
+                + low[candidateB] / (low[candidateA] + low[candidateB] + 1e-9);
+        final int slot = scoreA >= scoreB ? candidateA : candidateB;
+        return (int) Math.round(first + slot * periodHops);
+    }
+
+    private double peakAround(float[] strength, int hop, int radius) {
+        double peak = 0;
+        for (int i = Math.max(0, hop - radius); i <= hop + radius && i < onsetCount; i++) {
+            peak = Math.max(peak, strength[i]);
+        }
+        return peak;
+    }
+
+    private double meanDb(int fromBlock, int toBlock) {
+        double sum = 0;
+        for (int i = fromBlock; i < toBlock; i++) sum += Math.pow(10, blockDb[i] / 10.0);
+        return toDb(sum / Math.max(1, toBlock - fromBlock));
     }
 
     /**
@@ -267,6 +376,7 @@ public final class SongAnalysis {
         this.videoId = videoId;
         this.durationMs = durationMs;
         this.timelineOffsetMs = 0;
+        this.decoded = true;
     }
 
     /**
@@ -364,7 +474,32 @@ public final class SongAnalysis {
         final double left = r[bestLag - 1], center = r[bestLag], right = r[bestLag + 1];
         final double denominator = left - 2 * center + right;
         final double shift = denominator == 0 ? 0 : Math.max(-0.5, Math.min(0.5, 0.5 * (left - right) / denominator));
-        final double period = bestLag + shift;
+        double period = bestLag + shift;
+        // A lag of several beats pins the period down more finely than one beat: a hop of
+        // error there is a fraction of a hop per beat. Over a minute of song that decides
+        // whether the beat grid still lands on the beats at the end.
+        for (int beats : new int[]{4, 8, 16}) {
+            final int multipleLag = (int) Math.round(period * beats);
+            if (multipleLag + 4 >= n / 2) break;
+            int peakLag = -1;
+            double peak = -1;
+            final double[] around = new double[9];
+            for (int d = -4; d <= 4; d++) {
+                final int lag = multipleLag + d;
+                double sum = 0;
+                for (int i = 0; i + lag < n; i++) sum += o[i] * o[i + lag];
+                around[d + 4] = sum / (n - lag);
+                if (around[d + 4] > peak) {
+                    peak = around[d + 4];
+                    peakLag = d + 4;
+                }
+            }
+            if (peakLag <= 0 || peakLag >= 8) continue;
+            final double l = around[peakLag - 1], c = around[peakLag], r2 = around[peakLag + 1];
+            final double den = l - 2 * c + r2;
+            final double fine = den == 0 ? 0 : Math.max(-0.5, Math.min(0.5, 0.5 * (l - r2) / den));
+            period = (multipleLag + peakLag - 4 + fine) / beats;
+        }
         final double bpm = 60_000.0 / (period * HOP_MS);
         final double confidence = Math.max(0, Math.min(1, (center - rMean) / center));
 

@@ -379,6 +379,9 @@ public class CrossfadePatch {
             long elapsed = System.currentTimeMillis() - startTimeMs;
             float t = Math.min(1.0f, (float) elapsed / fadeDurationMs);
             if (curve != null) {
+                // A planned DJ mix keeps the outgoing song up until its last bars.
+                final float djVolume = AutoMixPatch.getDjOutgoingVolume();
+                if (!Float.isNaN(djVolume)) return djVolume;
                 return curve.out(t);
             }
             return startVolume * (1.0f - t);
@@ -966,7 +969,8 @@ public class CrossfadePatch {
             ExoPlayerAccess outgoing = outgoingAwaitingLoad;
             if (outgoing != null) {
                 outgoingAwaitingLoad = null;
-                preStartOutgoingFadeOut(outgoing);
+                // A planned DJ mix starts the fade-out with the next song, on the beat.
+                if (!AutoMixPatch.isDjPlanArmed()) preStartOutgoingFadeOut(outgoing);
             }
         }
         logDebug(() -> "onBeforeLoadVideo medialibPlayer=@" + System.identityHashCode(newAtzqInstance)
@@ -1181,6 +1185,25 @@ public class CrossfadePatch {
     }
 
     private static void onPendingPlayerReady(ExoPlayerAccess newPlayer) {
+        // A planned DJ mix holds the next song until its first downbeat lands on the phrase.
+        long incomingPositionMs = 0;
+        try {
+            incomingPositionMs = Math.max(0, newPlayer.patch_getCurrentPosition());
+        } catch (Exception ignored) {}
+        final long holdMs = AutoMixPatch.prepareDjStart(incomingPositionMs);
+        if (holdMs > 0) {
+            try { newPlayer.patch_setPlayWhenReady(false); } catch (Exception ignored) {}
+            logDebug(() -> "onPendingPlayerReady: holding for a DJ mix " + holdMs + "ms");
+            mainHandler.postDelayed(() -> {
+                if (!crossfadeInProgress || newPlayer != pendingInPlayer) return;
+                onPendingPlayerReadyNow(newPlayer);
+            }, holdMs);
+            return;
+        }
+        onPendingPlayerReadyNow(newPlayer);
+    }
+
+    private static void onPendingPlayerReadyNow(ExoPlayerAccess newPlayer) {
         FadeCurve curve = Settings.CROSSFADE_CURVE.get();
         long fadeDuration = getCrossfadeDurationMs();
 
@@ -1563,6 +1586,8 @@ public class CrossfadePatch {
 
                 FadeCurve curve = Settings.CROSSFADE_CURVE.get();
                 float inVol = curve.in(t);
+                final float djVolume = AutoMixPatch.getDjIncomingVolume();
+                if (!Float.isNaN(djVolume)) inVol = djVolume;
                 currentFadeInVolume = inVol;
 
                 try {

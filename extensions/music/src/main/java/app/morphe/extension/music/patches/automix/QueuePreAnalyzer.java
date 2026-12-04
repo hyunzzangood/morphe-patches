@@ -84,7 +84,20 @@ public final class QueuePreAnalyzer {
      */
     private static final Map<Class<?>, Method> videoIdGetters = new ConcurrentHashMap<>();
 
+    @Nullable
+    private static volatile String lastCurrentVideoId;
+    @Nullable
+    private static volatile String lastNextVideoId;
+
     private QueuePreAnalyzer() {
+    }
+
+    /**
+     * @return The song after the current one in the last queue window, or null if unknown.
+     */
+    @Nullable
+    public static String nextVideoId(String currentVideoId) {
+        return currentVideoId.equals(lastCurrentVideoId) ? lastNextVideoId : null;
     }
 
     /**
@@ -104,11 +117,18 @@ public final class QueuePreAnalyzer {
             final String id = ids.get(i);
             if (id != null && !id.equals(currentVideoId)) upcoming.add(id);
         }
+        if (current >= 0) {
+            lastCurrentVideoId = currentVideoId;
+            lastNextVideoId = upcoming.isEmpty() ? null : upcoming.get(0);
+        }
         if (verbose) {
             Logger.printInfo(() -> "AutoMix queue: current=" + currentVideoId + " window=" + ids + " upcoming=" + upcoming);
         }
 
-        for (String id : upcoming) {
+        // The next song first, then the current one, whose beat grid the mix out of it needs.
+        final List<String> toAnalyze = new ArrayList<>(upcoming);
+        if (current >= 0) toAnalyze.add(Math.min(1, toAnalyze.size()), currentVideoId);
+        for (String id : toAnalyze) {
             if (!attempted.add(id)) continue;
             if (attempted.size() > MAX_ATTEMPTS_REMEMBERED) {
                 synchronized (attempted) {
@@ -190,7 +210,7 @@ public final class QueuePreAnalyzer {
 
     private static void analyze(String videoId, boolean verbose) {
         final SongFeatures known = FeatureCache.get(videoId);
-        if (known != null && known.bpm > 0 && (known.soundEndMs > 0 || known.outroStartMs > 0)) return;
+        if (known != null && known.decoded && known.bpm > 0 && known.downbeatMs >= 0) return;
         if (!networkAllowed()) {
             // Tried again on the next queue update, maybe on Wi-Fi.
             attempted.remove(videoId);
@@ -224,10 +244,13 @@ public final class QueuePreAnalyzer {
             download(format.getUrl(), format.getContentLength(), file);
 
             final SongAnalysis analysis = new SongAnalysis(true);
-            if (!decodeInto(file, analysis)) {
+            final KeyAnalyzer[] key = new KeyAnalyzer[1];
+            if (!decodeInto(file, analysis, key)) {
                 Logger.printInfo(() -> "AutoMix pre-analysis: could not decode " + videoId);
                 return;
             }
+            final double[] keyResult = key[0] == null ? null : key[0].result();
+            if (keyResult != null) analysis.setKey((int) keyResult[0], keyResult[1]);
             analysis.setDecodedTimeline(videoId, durationMs);
             final SongFeatures features = analysis.computeFeatures(System.currentTimeMillis() / 1000);
             if (features == null) return;
@@ -327,12 +350,20 @@ public final class QueuePreAnalyzer {
         }
     }
 
+    private static PcmFeed newFeed(MediaFormat format, KeyAnalyzer[] keyOut) {
+        final int sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+        final PcmFeed feed = new PcmFeed(sampleRate, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+        keyOut[0] = new KeyAnalyzer(sampleRate);
+        feed.keyAnalyzer = keyOut[0];
+        return feed;
+    }
+
     /**
      * Decodes the whole file into the analysis.
      *
      * @return If the file had an audio track that decoded to the end.
      */
-    private static boolean decodeInto(File file, SongAnalysis analysis) throws Exception {
+    private static boolean decodeInto(File file, SongAnalysis analysis, KeyAnalyzer[] keyOut) throws Exception {
         final MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
         try {
@@ -382,16 +413,11 @@ public final class QueuePreAnalyzer {
                         encoding = outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING);
                     }
                     if (!PcmFeed.isSupported(encoding)) return false;
-                    feed = new PcmFeed(outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE),
-                            outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+                    if (feed == null) feed = newFeed(outputFormat, keyOut);
                 } else if (outputIndex >= 0) {
                     final ByteBuffer output = codec.getOutputBuffer(outputIndex);
                     if (output != null && info.size > 0) {
-                        if (feed == null) {
-                            final MediaFormat outputFormat = codec.getOutputFormat();
-                            feed = new PcmFeed(outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE),
-                                    outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
-                        }
+                        if (feed == null) feed = newFeed(codec.getOutputFormat(), keyOut);
                         output.position(info.offset);
                         output.limit(info.offset + info.size);
                         feed.feed(output.order(java.nio.ByteOrder.nativeOrder()), encoding, analysis, null);
