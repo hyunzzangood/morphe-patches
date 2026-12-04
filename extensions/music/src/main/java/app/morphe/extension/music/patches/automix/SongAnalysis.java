@@ -261,6 +261,15 @@ public final class SongAnalysis {
     }
 
     /**
+     * For a song decoded ahead of time from its beginning, where the analysis times are the song positions.
+     */
+    public void setDecodedTimeline(String videoId, long durationMs) {
+        this.videoId = videoId;
+        this.durationMs = durationMs;
+        this.timelineOffsetMs = 0;
+    }
+
+    /**
      * If the playback head of this song's track is its song position: it started at the
      * beginning of the song in a track of its own and was not seeked.
      */

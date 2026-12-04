@@ -7,7 +7,6 @@
 package app.morphe.extension.music.patches;
 
 import static app.morphe.extension.music.patches.automix.SongAnalysis.BLOCK_MS;
-import static app.morphe.extension.music.patches.automix.SongAnalysis.HOP_MS;
 import static app.morphe.extension.music.patches.automix.SongAnalysis.OUTRO_DROP_DB;
 import static app.morphe.extension.music.patches.automix.SongAnalysis.SILENCE_DBFS;
 import static app.morphe.extension.music.patches.automix.SongAnalysis.toDb;
@@ -27,6 +26,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import app.morphe.extension.music.patches.automix.FeatureCache;
+import app.morphe.extension.music.patches.automix.PcmFeed;
+import app.morphe.extension.music.patches.automix.QueuePreAnalyzer;
 import app.morphe.extension.music.patches.automix.SongAnalysis;
 import app.morphe.extension.music.patches.automix.SongFeatures;
 import app.morphe.extension.music.patches.automix.TempoMatcher;
@@ -53,6 +54,7 @@ public final class AutoMixPatch {
     private static final boolean SMART_ENABLED = Settings.AUTOMIX_SMART_CROSSFADE.get();
     private static final boolean BASS_SWAP_ENABLED = Settings.AUTOMIX_BASS_SWAP.get();
     private static final boolean TEMPO_MATCH_ENABLED = Settings.AUTOMIX_TEMPO_MATCH.get();
+    private static final boolean PREANALYZE_ENABLED = Settings.AUTOMIX_PREANALYZE.get();
     /**
      * Bass swap needs the track tracking of the analysis to tell the outgoing track apart.
      */
@@ -60,10 +62,6 @@ public final class AutoMixPatch {
             || TEMPO_MATCH_ENABLED;
 
     private static final long METER_REPORT_MS = 1000;
-    /**
-     * Corner of the low pass that leaves kick and bass for the onset detection.
-     */
-    private static final double ONSET_LOW_PASS_HZ = 200.0;
     /**
      * A track that wrote nothing for this long has stopped.
      */
@@ -217,6 +215,19 @@ public final class AutoMixPatch {
             learnAsync(current.song);
             current.song = new SongAnalysis(false);
             song = current.song;
+        }
+    }
+
+    /**
+     * Injection point. Called with the window of the queue that the app shows to media controllers,
+     * which starts at the current song.
+     */
+    public static void onQueueWindow(@Nullable java.util.List<?> items) {
+        if (!PREANALYZE_ENABLED) return;
+        try {
+            QueuePreAnalyzer.onQueueWindow(items, VideoInformation.getVideoId(), METER_ENABLED);
+        } catch (Exception ex) {
+            Logger.printInfo(() -> "AutoMix queue failure", ex);
         }
     }
 
@@ -669,15 +680,11 @@ public final class AutoMixPatch {
      * Analyzes the audio of one AudioTrack. Only used on that track's playback thread,
      * except for {@link #song} and {@link #lastWriteMs}.
      */
-    private static final class Meter {
+    private static final class Meter implements PcmFeed.BlockListener {
         final AudioTrack track;
         final int encoding;
-        final int sampleRate;
-        final int channels;
         final boolean supported;
-        final int framesPerBlock;
-        final int framesPerHop;
-        final double lowPassCoefficient;
+        final PcmFeed feed;
 
         /**
          * The song this track plays. Replaced when the next song continues in the same track.
@@ -685,35 +692,24 @@ public final class AutoMixPatch {
         volatile SongAnalysis song;
         volatile long lastWriteMs;
 
-        int blockFrames;
-        double blockSumOfSquares;
-        int hopFrames;
-        double hopSumOfSquares;
-        double lowPass;
-        double previousHopDb = -180.0;
-
-        double reportPeak;
         long reportBlocks;
         double reportPowerSum;
+        @Nullable
+        SongAnalysis reportSong;
 
         Meter(AudioTrack track, SongAnalysis song) {
             this.track = track;
             this.song = song;
             this.encoding = track.getAudioFormat();
-            this.sampleRate = track.getSampleRate();
-            this.channels = Math.max(1, track.getChannelCount());
-            this.supported = encoding == AudioFormat.ENCODING_PCM_16BIT
-                    || encoding == AudioFormat.ENCODING_PCM_FLOAT;
-            this.framesPerBlock = (int) Math.max(1, (long) sampleRate * BLOCK_MS / 1000);
-            this.framesPerHop = (int) Math.max(1, (long) sampleRate * HOP_MS / 1000);
-            this.lowPassCoefficient = 1 - Math.exp(-2 * Math.PI * ONSET_LOW_PASS_HZ / Math.max(1, sampleRate));
+            this.supported = PcmFeed.isSupported(encoding);
+            this.feed = new PcmFeed(track.getSampleRate(), track.getChannelCount());
             this.lastWriteMs = SystemClock.uptimeMillis();
         }
 
         void announce() {
             final String message = String.format(Locale.US,
                     "AutoMix: %s %d Hz %dch, session %d%s",
-                    encodingName(encoding), sampleRate, channels, track.getAudioSessionId(),
+                    encodingName(encoding), feed.sampleRate, feed.channels, track.getAudioSessionId(),
                     supported ? "" : " - not analyzable");
             Logger.printInfo(() -> message);
             // Called on the playback thread.
@@ -724,60 +720,23 @@ public final class AutoMixPatch {
             lastWriteMs = SystemClock.uptimeMillis();
             if (!supported) return;
 
-            final boolean pcm16 = encoding == AudioFormat.ENCODING_PCM_16BIT;
-            final int bytesPerSample = pcm16 ? 2 : 4;
-            final int frameBytes = bytesPerSample * channels;
-            final int end = audio.limit();
-            for (int i = audio.position(); i + frameBytes <= end; i += frameBytes) {
-                double sum = 0;
-                double sumOfSquares = 0;
-                for (int c = 0; c < channels; c++) {
-                    final int index = i + c * bytesPerSample;
-                    final double sample = pcm16 ? audio.getShort(index) / 32768.0 : audio.getFloat(index);
-                    sum += sample;
-                    sumOfSquares += sample * sample;
-                    final double magnitude = Math.abs(sample);
-                    if (magnitude > reportPeak) reportPeak = magnitude;
-                }
-                addFrame(sum / channels, sumOfSquares);
-            }
-        }
-
-        private void addFrame(double mono, double sumOfSquares) {
-            blockSumOfSquares += sumOfSquares;
-            if (++blockFrames >= framesPerBlock) endBlock();
-
-            // Kick and bass carry the beat in most music.
-            lowPass += lowPassCoefficient * (mono - lowPass);
-            hopSumOfSquares += lowPass * lowPass;
-            if (++hopFrames >= framesPerHop) endHop();
-        }
-
-        private void endHop() {
-            final double hopDb = toDb(hopSumOfSquares / hopFrames);
-            hopFrames = 0;
-            hopSumOfSquares = 0;
-            song.addOnset(Math.max(0, hopDb - previousHopDb));
-            previousHopDb = hopDb;
-        }
-
-        private void endBlock() {
-            final double power = blockSumOfSquares / ((double) blockFrames * channels);
-            blockFrames = 0;
-            blockSumOfSquares = 0;
-
             final SongAnalysis analysis = song;
-            analysis.addBlock(power);
-
-            if (!METER_ENABLED) return;
-            reportPowerSum += power;
-            if (++reportBlocks * BLOCK_MS >= METER_REPORT_MS) report(analysis);
+            reportSong = analysis;
+            feed.feed(audio, encoding, analysis, METER_ENABLED ? this : null);
         }
 
-        private void report(SongAnalysis analysis) {
+        @Override
+        public void onBlock(double power) {
+            reportPowerSum += power;
+            if (++reportBlocks * BLOCK_MS >= METER_REPORT_MS) report();
+        }
+
+        private void report() {
+            final SongAnalysis analysis = reportSong;
+            if (analysis == null) return;
             final double rmsDb = toDb(reportPowerSum / reportBlocks);
-            final double peakDb = 20.0 * Math.log10(Math.max(reportPeak, 1e-9));
-            final long headMs = (track.getPlaybackHeadPosition() & 0xFFFFFFFFL) * 1000 / sampleRate;
+            final double peakDb = 20.0 * Math.log10(Math.max(feed.peak, 1e-9));
+            final long headMs = (track.getPlaybackHeadPosition() & 0xFFFFFFFFL) * 1000 / feed.sampleRate;
             final boolean current = this == newestMeter;
 
             Logger.printInfo(() -> String.format(Locale.US,
@@ -789,7 +748,7 @@ public final class AutoMixPatch {
 
             reportBlocks = 0;
             reportPowerSum = 0;
-            reportPeak = 0;
+            feed.peak = 0;
         }
     }
 }

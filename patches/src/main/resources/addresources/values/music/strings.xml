@@ -362,7 +362,13 @@ Needs Crossfade"</string>
     <string name="morphe_music_automix_tempo_match_title">AutoMix tempo match</string>
     <string name="morphe_music_automix_tempo_match_summary">"Plays the next song at the tempo of the current one during the crossfade and lines up their beats, then returns to its own tempo
 
-Works when the next song was played to its end before and the tempos are within 8%. Needs Crossfade"</string>
+Works when the next song was analyzed ahead or played to its end before, and the tempos are within 8%. Needs Crossfade"</string>
+    <string name="morphe_music_automix_preanalyze_title">AutoMix analyzes the queue ahead</string>
+    <string name="morphe_music_automix_preanalyze_summary">"Analyzes the next two songs of the queue before they play, so AutoMix knows their tempo and ending the first time
+
+Uses about 1 to 2 MB of data per song"</string>
+    <string name="morphe_music_automix_preanalyze_mobile_data_title">Analyze ahead on mobile data</string>
+    <string name="morphe_music_automix_preanalyze_mobile_data_summary">Also analyzes ahead on metered networks, not only on Wi-Fi</string>
     <string name="morphe_music_automix_meter_title">AutoMix audio meter</string>
     <string name="morphe_music_automix_meter_summary">"Shows the audio format and AutoMix decisions as toasts, and writes the loudness to the debug log
 
