@@ -6,29 +6,44 @@
 
 package app.morphe.extension.music.patches;
 
+import static app.morphe.extension.music.patches.automix.SongAnalysis.BLOCK_MS;
+import static app.morphe.extension.music.patches.automix.SongAnalysis.HOP_MS;
+import static app.morphe.extension.music.patches.automix.SongAnalysis.OUTRO_DROP_DB;
+import static app.morphe.extension.music.patches.automix.SongAnalysis.SILENCE_DBFS;
+import static app.morphe.extension.music.patches.automix.SongAnalysis.toDb;
+
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.os.SystemClock;
 
+import androidx.annotation.Nullable;
+
 import java.nio.ByteBuffer;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
+import app.morphe.extension.music.patches.automix.FeatureCache;
+import app.morphe.extension.music.patches.automix.SongAnalysis;
+import app.morphe.extension.music.patches.automix.SongFeatures;
 import app.morphe.extension.music.settings.Settings;
+import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 
 /**
- * AutoMix: analyzes the audio that is played to choose when and how long Crossfade blends tracks.
+ * AutoMix: analyzes the audio that is played to choose when and how long Crossfade blends tracks,
+ * and swaps the bass of the two tracks during the blend.
  * <p>
- * Stage 2, smart crossfade: the loudness of the playing song is tracked in 100 ms blocks.
- * Near the end of the song, trailing silence starts a short blend right away, and an outro that
- * has fallen well below the song's own loudness starts a long blend that covers the rest of it.
- * Otherwise Crossfade keeps its fixed trigger.
- * <p>
- * Audio arrives on the playback thread of each player and is analyzed there with one pass over
- * the samples. Crossfade polls the results on the main thread.
+ * Each AudioTrack gets a {@link Meter} that analyzes its audio into a {@link SongAnalysis}.
+ * The outgoing track of a crossfade keeps analyzing its song until it stops, so the end of the
+ * song is still observed. Once a track stops, what was learned is stored per video id in the
+ * {@link FeatureCache}, and the next time the song plays its learned outro or sound end starts
+ * the crossfade. Songs that are not known yet use the live loudness: trailing silence or a
+ * quiet outro near the end.
  */
 @SuppressWarnings("unused")
 public final class AutoMixPatch {
@@ -41,29 +56,22 @@ public final class AutoMixPatch {
      */
     private static final boolean ANALYSIS_ENABLED = METER_ENABLED || SMART_ENABLED || BASS_SWAP_ENABLED;
 
-    private static final long BLOCK_MS = 100;
-    /**
-     * Length of the "now" loudness window.
-     */
-    private static final int RECENT_BLOCKS = 20;
     private static final long METER_REPORT_MS = 1000;
+    /**
+     * Corner of the low pass that leaves kick and bass for the onset detection.
+     */
+    private static final double ONSET_LOW_PASS_HZ = 200.0;
+    /**
+     * A track that wrote nothing for this long has stopped.
+     */
+    private static final long TRACK_STOPPED_MS = 3_000;
 
     /**
-     * Below this a block is silence. Also excludes silence from the song loudness.
-     */
-    private static final double SILENCE_DBFS = -50.0;
-    /**
-     * An outro is at least this much quieter than the song. Device logs showed quiet outros
-     * 7 to 8 dB below the song, and only the last seconds of a fade-out 10 dB below.
-     */
-    private static final double OUTRO_DROP_DB = 7.0;
-
-    /**
-     * Less analyzed audio than this, and the song loudness is not trusted.
+     * Less analyzed audio than this, and the live song loudness is not trusted.
      */
     private static final long MIN_ANALYZED_MS = 30_000;
     /**
-     * Smart triggers are only considered this close to the end of the song.
+     * Live triggers are only considered this close to the end of the song.
      */
     private static final long SILENCE_WINDOW_MS = 25_000;
     private static final long OUTRO_WINDOW_MS = 15_000;
@@ -73,6 +81,15 @@ public final class AutoMixPatch {
     private static final long SILENCE_FADE_MS = 1_500;
     private static final long OUTRO_FADE_MIN_MS = 4_000;
     private static final long OUTRO_FADE_MAX_MS = 12_000;
+    /**
+     * A learned outro starts the crossfade at most this long before the sound ends,
+     * so a long quiet ending is not cut off entirely.
+     */
+    private static final long LEARNED_OUTRO_MAX_LEAD_MS = 20_000;
+    /**
+     * A smart duration that was never cleared by a finished crossfade expires after this.
+     */
+    private static final long SMART_FADE_EXPIRY_MS = 30_000;
 
     /**
      * Corner of the low shelf that carries kick and bass.
@@ -89,32 +106,43 @@ public final class AutoMixPatch {
     private static final double BASS_SWAP_START = 0.35;
     private static final double BASS_SWAP_END = 0.65;
     /**
-     * A smart duration that was never cleared by a finished crossfade expires after this.
+     * A crossfade that never reported its end stops swapping after this, so no track keeps a cut bass.
      */
-    private static final long SMART_FADE_EXPIRY_MS = 30_000;
+    private static final long BASS_SWAP_EXPIRY_MS = 30_000;
 
     /**
      * Keyed by AudioTrack, since the players of a crossfade can share an audio session.
      */
     private static final Map<AudioTrack, Meter> meters = new ConcurrentHashMap<>();
+    private static final Map<AudioTrack, BassSwapWriter> bassSwapWriters = new ConcurrentHashMap<>();
+    private static final ExecutorService learner = Executors.newSingleThreadExecutor();
 
     /**
-     * The track of the player that started last. Only its audio belongs to the current song.
+     * The meter of the track that started last. It plays the current song.
      */
-    private static volatile AudioTrack newestTrack;
+    @Nullable
+    private static volatile Meter newestMeter;
     /**
-     * Set when a song loads into a new crossfade player, until that player's track appears,
-     * so the audio of the outgoing song is not counted for the incoming one.
+     * Set when a song loads into a new crossfade player, until that player's track appears.
      */
     private static volatile boolean awaitingNewTrack;
-    private static volatile SongAnalysis song = new SongAnalysis();
+    /**
+     * The analysis of the current song. A placeholder while {@link #awaitingNewTrack}.
+     */
+    private static volatile SongAnalysis song = new SongAnalysis(false);
 
     private static volatile long smartFadeMs;
     private static volatile long smartFadeSetAtMs;
 
+    @Nullable
+    private static String cachedVideoId;
+    @Nullable
+    private static SongFeatures cachedFeatures;
+
     /**
      * The track of the song that a crossfade fades out, captured when the next song loads.
      */
+    @Nullable
     private static volatile AudioTrack crossfadeOutgoingTrack;
     /**
      * Uptime of the start of the running crossfade, or 0 if none runs.
@@ -122,11 +150,6 @@ public final class AutoMixPatch {
     private static volatile long crossfadeStartMs;
     private static volatile long crossfadeDurationMs;
     private static volatile long crossfadeLoadMs;
-    /**
-     * A crossfade that never reported its end stops swapping after this, so no track keeps a cut bass.
-     */
-    private static final long BASS_SWAP_EXPIRY_MS = 30_000;
-    private static final Map<AudioTrack, BassSwapWriter> bassSwapWriters = new ConcurrentHashMap<>();
 
     private AutoMixPatch() {
     }
@@ -152,16 +175,18 @@ public final class AutoMixPatch {
     }
 
     private static Meter onNewTrack(AudioTrack track) {
-        // Players are short-lived with crossfade, keep only the recent ones.
-        if (meters.size() >= 4) meters.clear();
-
-        Meter meter = new Meter(track);
-        meters.put(track, meter);
-        newestTrack = track;
-        if (awaitingNewTrack) {
-            awaitingNewTrack = false;
-            song = new SongAnalysis();
+        // Tracks of released players that were not swept yet.
+        if (meters.size() >= 6) {
+            for (Meter old : meters.values()) learnAsync(old.song);
+            meters.clear();
         }
+
+        // A track recreated in the middle of a song is noticed by the timeline check of the analysis.
+        Meter meter = new Meter(track, new SongAnalysis(true));
+        meters.put(track, meter);
+        newestMeter = meter;
+        awaitingNewTrack = false;
+        song = meter.song;
         meter.announce();
         return meter;
     }
@@ -172,15 +197,24 @@ public final class AutoMixPatch {
      * @param intoNewPlayer If the song loads into the incoming player of a crossfade.
      */
     public static void onSongLoading(boolean intoNewPlayer) {
+        final Meter current = newestMeter;
         if (intoNewPlayer) {
-            crossfadeOutgoingTrack = newestTrack;
+            crossfadeOutgoingTrack = current == null ? null : current.track;
             crossfadeLoadMs = SystemClock.uptimeMillis();
             crossfadeStartMs = 0;
         }
         if (!ANALYSIS_ENABLED) return;
 
-        song = new SongAnalysis();
-        awaitingNewTrack = intoNewPlayer;
+        if (intoNewPlayer) {
+            // The outgoing meter keeps analyzing its song until its track stops.
+            awaitingNewTrack = true;
+            song = new SongAnalysis(false);
+        } else if (current != null) {
+            // The next song continues in the same track.
+            learnAsync(current.song);
+            current.song = new SongAnalysis(false);
+            song = current.song;
+        }
     }
 
     /**
@@ -191,31 +225,100 @@ public final class AutoMixPatch {
         crossfadeStartMs = SystemClock.uptimeMillis();
     }
 
+    private static void learnAsync(SongAnalysis analysis) {
+        if (!SMART_ENABLED || !analysis.freshTrack) return;
+        learner.execute(() -> {
+            try {
+                SongFeatures features = analysis.computeFeatures(System.currentTimeMillis() / 1000);
+                if (features == null) return;
+                FeatureCache.put(analysis.videoId, features);
+                if (METER_ENABLED) {
+                    Utils.runOnMainThread(() -> Utils.showToastShort("AutoMix: learned " + features));
+                }
+            } catch (Exception ex) {
+                Logger.printInfo(() -> "AutoMix learn failure", ex);
+            }
+        });
+    }
+
     /**
-     * Called by the Crossfade auto-advance monitor on the main thread.
+     * Learns the songs of tracks that stopped playing.
+     */
+    private static void sweepStoppedTracks() {
+        final long now = SystemClock.uptimeMillis();
+        for (Iterator<Meter> it = meters.values().iterator(); it.hasNext(); ) {
+            Meter meter = it.next();
+            if (meter != newestMeter && now - meter.lastWriteMs > TRACK_STOPPED_MS) {
+                it.remove();
+                learnAsync(meter.song);
+            }
+        }
+    }
+
+    @Nullable
+    private static SongFeatures learnedFeatures(String videoId, long durationMs) {
+        if (!videoId.equals(cachedVideoId)) {
+            cachedVideoId = videoId;
+            cachedFeatures = FeatureCache.get(videoId);
+        }
+        final SongFeatures features = cachedFeatures;
+        // Another upload or edit of the song.
+        if (features == null || Math.abs(features.durationMs - durationMs) > 2000) return null;
+        return features;
+    }
+
+    /**
+     * Called by the Crossfade auto-advance monitor on the main thread about every 100 ms.
      *
      * @return The crossfade duration to start a smart crossfade now with, or 0 to keep the fixed trigger.
      */
     public static long getSmartTriggerFadeMs(long positionMs, long durationMs) {
-        if (!SMART_ENABLED || awaitingNewTrack) return 0;
-
-        final long remaining = durationMs - positionMs;
-        if (remaining <= 0 || remaining > SILENCE_WINDOW_MS) return 0;
+        if (!SMART_ENABLED) return 0;
+        sweepStoppedTracks();
+        if (awaitingNewTrack) return 0;
 
         final SongAnalysis analysis = song;
-        if (analysis.analyzedMs < MIN_ANALYZED_MS) return 0;
+        final String videoId = VideoInformation.getVideoId();
+        analysis.onPlayerPosition(positionMs, durationMs, videoId);
+
+        final long remaining = durationMs - positionMs;
+        if (remaining <= 0) return 0;
+        final long userFade = Settings.CROSSFADE_DURATION.get().milliseconds;
 
         final String reason;
         final long fade;
-        if (analysis.silenceMs >= SILENCE_HOLD_MS) {
-            reason = "trailing silence";
-            fade = SILENCE_FADE_MS;
-        } else if (remaining <= OUTRO_WINDOW_MS && analysis.quietMs >= OUTRO_HOLD_MS) {
-            reason = "outro";
-            final long userFade = Settings.CROSSFADE_DURATION.get().milliseconds;
-            fade = Math.max(userFade, Math.max(OUTRO_FADE_MIN_MS, Math.min(OUTRO_FADE_MAX_MS, remaining)));
+        final SongFeatures learned = learnedFeatures(videoId, durationMs);
+        final boolean knowsEnding = learned != null && (learned.outroStartMs > 0 || learned.soundEndMs > 0);
+        if (knowsEnding) {
+            final long soundEnd = learned.soundEndMs > 0 ? learned.soundEndMs : durationMs;
+            final long trigger;
+            if (learned.outroStartMs > 0) {
+                trigger = Math.max(learned.outroStartMs, soundEnd - LEARNED_OUTRO_MAX_LEAD_MS);
+            } else {
+                trigger = soundEnd - userFade;
+            }
+            if (positionMs < trigger) return 0;
+
+            final long left = Math.max(0, soundEnd - positionMs);
+            if (learned.outroStartMs > 0) {
+                reason = "learned outro";
+                fade = Math.max(userFade, Math.max(OUTRO_FADE_MIN_MS, Math.min(OUTRO_FADE_MAX_MS, left)));
+            } else {
+                reason = "learned sound end";
+                fade = Math.max(SILENCE_FADE_MS, Math.min(userFade, left + SILENCE_FADE_MS));
+            }
         } else {
-            return 0;
+            if (remaining > SILENCE_WINDOW_MS || analysis.analyzedMs < MIN_ANALYZED_MS) return 0;
+
+            if (analysis.silenceMs >= SILENCE_HOLD_MS) {
+                reason = "trailing silence";
+                fade = SILENCE_FADE_MS;
+            } else if (remaining <= OUTRO_WINDOW_MS && analysis.quietMs >= OUTRO_HOLD_MS) {
+                reason = "outro";
+                fade = Math.max(userFade, Math.max(OUTRO_FADE_MIN_MS, Math.min(OUTRO_FADE_MAX_MS, remaining)));
+            } else {
+                return 0;
+            }
         }
 
         smartFadeMs = fade;
@@ -473,70 +576,9 @@ public final class AutoMixPatch {
         };
     }
 
-    private static double toDb(double power) {
-        return power <= 1e-18 ? -180.0 : 10.0 * Math.log10(power);
-    }
-
     /**
-     * Loudness of the current song. Written on the playback thread, read on the main thread.
-     */
-    private static final class SongAnalysis {
-        private double loudPowerSum;
-        private long loudBlocks;
-        private final double[] recent = new double[RECENT_BLOCKS];
-        private int recentIndex;
-        private int recentCount;
-        private double recentPowerSum;
-
-        volatile long analyzedMs;
-        /**
-         * Mean loudness of the song's non-silent blocks.
-         */
-        volatile double bodyDb = -180.0;
-        /**
-         * Mean loudness of the last {@link #RECENT_BLOCKS} blocks.
-         */
-        volatile double recentDb = -180.0;
-        /**
-         * How long the audio has been silence, without a break.
-         */
-        volatile long silenceMs;
-        /**
-         * How long the recent loudness has been far below the song loudness, without a break.
-         */
-        volatile long quietMs;
-
-        void addBlock(double power) {
-            final double blockDb = toDb(power);
-
-            if (blockDb > SILENCE_DBFS) {
-                loudPowerSum += power;
-                loudBlocks++;
-                bodyDb = toDb(loudPowerSum / loudBlocks);
-                silenceMs = 0;
-            } else {
-                silenceMs += BLOCK_MS;
-            }
-
-            recentPowerSum += power - recent[recentIndex];
-            recent[recentIndex] = power;
-            recentIndex = (recentIndex + 1) % RECENT_BLOCKS;
-            if (recentCount < RECENT_BLOCKS) recentCount++;
-            final double now = toDb(Math.max(0, recentPowerSum) / recentCount);
-            recentDb = now;
-
-            if (loudBlocks > 0 && now <= bodyDb - OUTRO_DROP_DB) {
-                quietMs += BLOCK_MS;
-            } else {
-                quietMs = 0;
-            }
-
-            analyzedMs += BLOCK_MS;
-        }
-    }
-
-    /**
-     * Splits the audio of one AudioTrack into blocks. Only used on that track's playback thread.
+     * Analyzes the audio of one AudioTrack. Only used on that track's playback thread,
+     * except for {@link #song} and {@link #lastWriteMs}.
      */
     private static final class Meter {
         final AudioTrack track;
@@ -544,22 +586,39 @@ public final class AutoMixPatch {
         final int sampleRate;
         final int channels;
         final boolean supported;
-        final long samplesPerBlock;
+        final int framesPerBlock;
+        final int framesPerHop;
+        final double lowPassCoefficient;
 
-        long blockSamples;
+        /**
+         * The song this track plays. Replaced when the next song continues in the same track.
+         */
+        volatile SongAnalysis song;
+        volatile long lastWriteMs;
+
+        int blockFrames;
         double blockSumOfSquares;
+        int hopFrames;
+        double hopSumOfSquares;
+        double lowPass;
+        double previousHopDb = -180.0;
+
         double reportPeak;
         long reportBlocks;
         double reportPowerSum;
 
-        Meter(AudioTrack track) {
+        Meter(AudioTrack track, SongAnalysis song) {
             this.track = track;
+            this.song = song;
             this.encoding = track.getAudioFormat();
             this.sampleRate = track.getSampleRate();
             this.channels = Math.max(1, track.getChannelCount());
             this.supported = encoding == AudioFormat.ENCODING_PCM_16BIT
                     || encoding == AudioFormat.ENCODING_PCM_FLOAT;
-            this.samplesPerBlock = Math.max(1, (long) sampleRate * channels * BLOCK_MS / 1000);
+            this.framesPerBlock = (int) Math.max(1, (long) sampleRate * BLOCK_MS / 1000);
+            this.framesPerHop = (int) Math.max(1, (long) sampleRate * HOP_MS / 1000);
+            this.lowPassCoefficient = 1 - Math.exp(-2 * Math.PI * ONSET_LOW_PASS_HZ / Math.max(1, sampleRate));
+            this.lastWriteMs = SystemClock.uptimeMillis();
         }
 
         void announce() {
@@ -573,55 +632,71 @@ public final class AutoMixPatch {
         }
 
         void accept(ByteBuffer audio) {
+            lastWriteMs = SystemClock.uptimeMillis();
             if (!supported) return;
 
-            final int start = audio.position();
+            final boolean pcm16 = encoding == AudioFormat.ENCODING_PCM_16BIT;
+            final int bytesPerSample = pcm16 ? 2 : 4;
+            final int frameBytes = bytesPerSample * channels;
             final int end = audio.limit();
-            if (encoding == AudioFormat.ENCODING_PCM_16BIT) {
-                for (int i = start; i + 1 < end; i += 2) {
-                    add(audio.getShort(i) / 32768.0);
+            for (int i = audio.position(); i + frameBytes <= end; i += frameBytes) {
+                double sum = 0;
+                double sumOfSquares = 0;
+                for (int c = 0; c < channels; c++) {
+                    final int index = i + c * bytesPerSample;
+                    final double sample = pcm16 ? audio.getShort(index) / 32768.0 : audio.getFloat(index);
+                    sum += sample;
+                    sumOfSquares += sample * sample;
+                    final double magnitude = Math.abs(sample);
+                    if (magnitude > reportPeak) reportPeak = magnitude;
                 }
-            } else {
-                for (int i = start; i + 3 < end; i += 4) {
-                    add(audio.getFloat(i));
-                }
+                addFrame(sum / channels, sumOfSquares);
             }
         }
 
-        private void add(double sample) {
-            blockSumOfSquares += sample * sample;
-            final double magnitude = Math.abs(sample);
-            if (magnitude > reportPeak) reportPeak = magnitude;
-            if (++blockSamples >= samplesPerBlock) endBlock();
+        private void addFrame(double mono, double sumOfSquares) {
+            blockSumOfSquares += sumOfSquares;
+            if (++blockFrames >= framesPerBlock) endBlock();
+
+            // Kick and bass carry the beat in most music.
+            lowPass += lowPassCoefficient * (mono - lowPass);
+            hopSumOfSquares += lowPass * lowPass;
+            if (++hopFrames >= framesPerHop) endHop();
+        }
+
+        private void endHop() {
+            final double hopDb = toDb(hopSumOfSquares / hopFrames);
+            hopFrames = 0;
+            hopSumOfSquares = 0;
+            song.addOnset(Math.max(0, hopDb - previousHopDb));
+            previousHopDb = hopDb;
         }
 
         private void endBlock() {
-            final double power = blockSumOfSquares / blockSamples;
-            blockSamples = 0;
+            final double power = blockSumOfSquares / ((double) blockFrames * channels);
+            blockFrames = 0;
             blockSumOfSquares = 0;
 
-            final boolean currentSong = track == newestTrack && !awaitingNewTrack;
-            if (currentSong) song.addBlock(power);
+            final SongAnalysis analysis = song;
+            analysis.addBlock(power);
 
             if (!METER_ENABLED) return;
             reportPowerSum += power;
-            if (++reportBlocks * BLOCK_MS >= METER_REPORT_MS) report(currentSong);
+            if (++reportBlocks * BLOCK_MS >= METER_REPORT_MS) report(analysis);
         }
 
-        private void report(boolean currentSong) {
+        private void report(SongAnalysis analysis) {
             final double rmsDb = toDb(reportPowerSum / reportBlocks);
             final double peakDb = 20.0 * Math.log10(Math.max(reportPeak, 1e-9));
             final long headMs = (track.getPlaybackHeadPosition() & 0xFFFFFFFFL) * 1000 / sampleRate;
-            final SongAnalysis analysis = song;
+            final boolean current = this == newestMeter;
 
             Logger.printInfo(() -> String.format(Locale.US,
-                    "AutoMix meter: track=@%x head=%dms rms=%.1f peak=%.1f%s%s",
+                    "AutoMix meter: track=@%x head=%dms rms=%.1f peak=%.1f%s | %s song=%.1f now=%.1f quiet=%dms silent=%dms",
                     System.identityHashCode(track), headMs, rmsDb, peakDb,
                     rmsDb < SILENCE_DBFS ? " SILENCE" : "",
-                    currentSong ? String.format(Locale.US,
-                            " | song=%.1f now=%.1f quiet=%dms silent=%dms",
-                            analysis.bodyDb, analysis.recentDb, analysis.quietMs, analysis.silenceMs)
-                            : " | outgoing"));
+                    current ? "current" : "outgoing",
+                    analysis.bodyDb, analysis.recentDb, analysis.quietMs, analysis.silenceMs));
 
             reportBlocks = 0;
             reportPowerSum = 0;

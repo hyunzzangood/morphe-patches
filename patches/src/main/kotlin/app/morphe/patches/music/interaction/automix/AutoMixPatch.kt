@@ -13,6 +13,7 @@ import app.morphe.patches.music.misc.extension.sharedExtensionPatch
 import app.morphe.patches.music.misc.settings.PreferenceScreen
 import app.morphe.patches.music.misc.settings.settingsPatch
 import app.morphe.patches.music.shared.Constants.COMPATIBILITY_YOUTUBE_MUSIC
+import app.morphe.patches.music.video.information.musicVideoInformationPatch
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 
 @Suppress("unused")
@@ -28,7 +29,9 @@ val autoMixPatch = patch(
         // AutoMix chooses when and how long Crossfade blends.
         crossfadePatch,
         // AutoMixPatch.onAudioWritten reads the decoded audio.
-        audioSinkHookPatch
+        audioSinkHookPatch,
+        // What AutoMix learns is stored per video id.
+        musicVideoInformationPatch
     )
 
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC)
