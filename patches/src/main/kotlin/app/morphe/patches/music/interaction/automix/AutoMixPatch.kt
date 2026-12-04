@@ -7,6 +7,7 @@
 package app.morphe.patches.music.interaction.automix
 
 import app.morphe.patcher.patch.patch
+import app.morphe.patches.music.interaction.crossfade.crossfadePatch
 import app.morphe.patches.music.misc.audiosink.audioSinkHookPatch
 import app.morphe.patches.music.misc.extension.sharedExtensionPatch
 import app.morphe.patches.music.misc.settings.PreferenceScreen
@@ -17,13 +18,15 @@ import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 @Suppress("unused")
 val autoMixPatch = patch(
     name = "AutoMix",
-    description = "Adds AutoMix, which analyzes the playing audio to blend tracks like a DJ. " +
-            "This early version only measures the audio loudness and logs it.",
+    description = "Adds AutoMix, which analyzes the playing audio so Crossfade starts at the outro " +
+            "or the trailing silence of a song, with a blend length that fits it.",
     default = false
 ) {
     dependsOn(
         sharedExtensionPatch,
         settingsPatch,
+        // AutoMix chooses when and how long Crossfade blends.
+        crossfadePatch,
         // AutoMixPatch.onAudioWritten reads the decoded audio.
         audioSinkHookPatch
     )
@@ -32,6 +35,7 @@ val autoMixPatch = patch(
 
     execute {
         PreferenceScreen.PLAYER.addPreferences(
+            SwitchPreference("morphe_music_automix_smart_crossfade", summary = true),
             SwitchPreference("morphe_music_automix_meter", summary = true)
         )
     }

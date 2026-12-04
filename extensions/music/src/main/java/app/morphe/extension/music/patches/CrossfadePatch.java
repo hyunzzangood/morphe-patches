@@ -959,6 +959,7 @@ public class CrossfadePatch {
         if (descriptor != null) {
             lastLoadDescriptor = descriptor;
         }
+        AutoMixPatch.onSongLoading(crossfadeInProgress);
         // Content is on its way, so the idle recovery must not abandon a slow load.
         if (crossfadeInProgress) {
             pendingLoadIssued = true;
@@ -1331,9 +1332,15 @@ public class CrossfadePatch {
                         return;
                     }
 
-                    if (remaining <= fadeDuration + AUTO_ADVANCE_TRIGGER_BUFFER_MS && remaining > 0) {
+                    // AutoMix can start earlier, at trailing silence or a fading outro.
+                    final boolean smartTrigger = !repeatSingleActive
+                            && AutoMixPatch.getSmartTriggerFadeMs(pos, dur) > 0;
+
+                    if (smartTrigger
+                            || (remaining <= fadeDuration + AUTO_ADVANCE_TRIGGER_BUFFER_MS && remaining > 0)) {
                         logDebug(() -> "Auto-advance: monitor trigger at remaining=" + remaining
-                                                + "ms (fadeDuration=" + fadeDuration + "ms)");
+                                                + "ms (fadeDuration=" + getCrossfadeDurationMs()
+                                                + "ms, smart=" + smartTrigger + ")");
                         stopAutoAdvanceMonitor();
 
                         // MEDIA_NEXT ignores repeat-one. If the self crossfade cannot start,
@@ -1517,6 +1524,7 @@ public class CrossfadePatch {
         outgoingFadePreStarted = false;
         outgoingAwaitingLoad = null;
         currentFadeInVolume = 0.0f;
+        AutoMixPatch.onCrossfadeFinished();
     }
 
     private static void animateCrossfade(final ExoPlayerAccess inPlayer, final long durationOverrideMs) {
@@ -2173,6 +2181,10 @@ public class CrossfadePatch {
     }
 
     private static int getCrossfadeDurationMs() {
+        // A smart AutoMix trigger chooses the duration of the crossfade it starts.
+        final long smartFadeMs = AutoMixPatch.getSmartFadeDurationMs();
+        if (smartFadeMs > 0) return (int) smartFadeMs;
+
         return Settings.CROSSFADE_DURATION.get().milliseconds;
     }
 

@@ -183,6 +183,7 @@ public class Settings extends SharedYouTubeSettings {
     public static final BooleanSetting CROSSFADE_SESSION_CONTROL = new BooleanSetting("morphe_music_crossfade_session_control", TRUE, parent(CROSSFADE_ENABLED));
 
     // AutoMix
+    public static final BooleanSetting AUTOMIX_SMART_CROSSFADE = new BooleanSetting("morphe_music_automix_smart_crossfade", TRUE, true, parent(CROSSFADE_ENABLED));
     public static final BooleanSetting AUTOMIX_METER = new BooleanSetting("morphe_music_automix_meter", FALSE, true);
 
     // Miscellaneous
