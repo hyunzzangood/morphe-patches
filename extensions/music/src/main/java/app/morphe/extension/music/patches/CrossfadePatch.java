@@ -1341,6 +1341,9 @@ public class CrossfadePatch {
                         logDebug(() -> "Auto-advance: monitor trigger at remaining=" + remaining
                                                 + "ms (fadeDuration=" + getCrossfadeDurationMs()
                                                 + "ms, smart=" + smartTrigger + ")");
+                        if (!smartTrigger && !repeatSingleActive) {
+                            AutoMixPatch.onFixedTrigger(pos, dur, fadeDuration);
+                        }
                         stopAutoAdvanceMonitor();
 
                         // MEDIA_NEXT ignores repeat-one. If the self crossfade cannot start,

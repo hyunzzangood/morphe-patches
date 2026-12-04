@@ -182,6 +182,35 @@ public final class AutoMixPatch {
     }
 
     /**
+     * Called by the Crossfade auto-advance monitor when it falls back to its fixed trigger,
+     * to show why AutoMix did not start the crossfade.
+     */
+    public static void onFixedTrigger(long positionMs, long durationMs, long fadeMs) {
+        if (!METER_ENABLED) return;
+
+        final SongAnalysis analysis = song;
+        final String reason;
+        if (!SMART_ENABLED) {
+            reason = "smart crossfade is off";
+        } else if (awaitingNewTrack) {
+            reason = "no audio of this song yet";
+        } else if (analysis.analyzedMs < MIN_ANALYZED_MS) {
+            reason = String.format(Locale.US, "only %ds analyzed, needs %ds",
+                    analysis.analyzedMs / 1000, MIN_ANALYZED_MS / 1000);
+        } else {
+            reason = String.format(Locale.US,
+                    "no quiet ending (song %.1f dBFS, now %.1f dBFS, needs %.0f dB lower)",
+                    analysis.bodyDb, analysis.recentDb, OUTRO_DROP_DB);
+        }
+
+        final String message = String.format(Locale.US,
+                "AutoMix: fixed %.1fs blend with %.1fs left, %s",
+                fadeMs / 1000.0, (durationMs - positionMs) / 1000.0, reason);
+        Logger.printInfo(() -> message);
+        Utils.showToastShort(message);
+    }
+
+    /**
      * Called by Crossfade for the duration of the crossfade it is running.
      *
      * @return The duration chosen by the last smart trigger, or 0 for the user's duration.
