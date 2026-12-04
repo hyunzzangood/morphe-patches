@@ -169,6 +169,10 @@ public final class AutoMixPatch {
     private static String djPlanKey;
     private static volatile boolean djPlanArmed;
     private static volatile long djStartMs;
+    /**
+     * Song position the next song starts from, its playback head counts from there.
+     */
+    private static volatile long djIncomingStartPositionMs;
 
     private AutoMixPatch() {
     }
@@ -260,9 +264,11 @@ public final class AutoMixPatch {
         if (djPlanArmed && plan != null) {
             djStartMs = crossfadeStartMs;
             final AudioTrack outgoingTrack = crossfadeOutgoingTrack;
-            final boolean locked = outgoingTrack != null && TempoMatcher.startBars(outgoingTrack,
+            final Meter outgoingMeter = outgoingTrack == null ? null : meters.get(outgoingTrack);
+            final boolean locked = outgoingMeter != null && outgoingMeter.headOffsetMs != Long.MIN_VALUE
+                    && TempoMatcher.startBars(outgoingTrack, outgoingMeter.headOffsetMs,
                     plan.outgoing.bpm, plan.outgoing.downbeatMs,
-                    plan.incoming.bpm, plan.incoming.downbeatMs,
+                    djIncomingStartPositionMs, plan.incoming.bpm, plan.incoming.downbeatMs,
                     plan.prerollMs + Math.round(plan.bars * plan.barMs / 4),
                     tempoCrossfade, METER_ENABLED);
             Logger.printInfo(() -> "AutoMix: DJ mix started, bars locked=" + locked);
@@ -312,7 +318,7 @@ public final class AutoMixPatch {
         final Meter outgoingMeter = outgoingTrack == null ? null : meters.get(outgoingTrack);
         if (outgoingMeter == null) return "no outgoing track";
         final SongAnalysis outgoing = outgoingMeter.song;
-        if (!outgoing.hasSongTimeline()) return "the song was seeked or resumed";
+        if (outgoingMeter.songPositionMs() < 0) return "the song position is unknown";
 
         // Outgoing tempo: learned, or estimated from what has played.
         double outBpm, outBeatMs, outConfidence;
@@ -343,8 +349,9 @@ public final class AutoMixPatch {
         }
 
         final double outBpmFinal = outBpm;
-        final boolean started = TempoMatcher.start(outgoingTrack, outBpm, outBeatMs,
-                inLearned.bpm, inLearned.beatOffsetMs, tempoCrossfade, METER_ENABLED);
+        // The incoming song starts from its beginning.
+        final boolean started = TempoMatcher.start(outgoingTrack, outgoingMeter.headOffsetMs, outBpm, outBeatMs,
+                0, inLearned.bpm, inLearned.beatOffsetMs, tempoCrossfade, METER_ENABLED);
         if (!started) {
             return String.format(Locale.US, "tempos too far apart (%.0f and %.0f BPM)", outBpm, inLearned.bpm);
         }
@@ -412,6 +419,8 @@ public final class AutoMixPatch {
         final SongAnalysis analysis = song;
         final String videoId = VideoInformation.getVideoId();
         analysis.onPlayerPosition(positionMs, durationMs, videoId);
+        final Meter current = newestMeter;
+        if (current != null) current.onPlayerPosition(positionMs);
 
         final long remaining = durationMs - positionMs;
         if (remaining <= 0) return 0;
@@ -532,7 +541,7 @@ public final class AutoMixPatch {
         final Meter outgoingMeter = outgoingTrack == null ? null : meters.get(outgoingTrack);
         if (!plan.incomingVideoId.equals(VideoInformation.getVideoId())) {
             failure = "another song loaded";
-        } else if (outgoingMeter == null || !outgoingMeter.song.hasSongTimeline()) {
+        } else if (outgoingMeter == null || outgoingMeter.songPositionMs() < 0) {
             failure = "the song position is unknown";
         }
         if (failure != null) {
@@ -543,8 +552,8 @@ public final class AutoMixPatch {
             return -1;
         }
 
-        final long outgoingPositionMs = (outgoingTrack.getPlaybackHeadPosition() & 0xFFFFFFFFL)
-                * 1000 / Math.max(1, outgoingTrack.getSampleRate());
+        final long outgoingPositionMs = outgoingMeter.songPositionMs();
+        djIncomingStartPositionMs = incomingPositionMs;
         final long delay = plan.startDelayMs(outgoingPositionMs, incomingPositionMs);
         Logger.printInfo(() -> "AutoMix: holding the next song " + delay + "ms, outgoing at "
                 + outgoingPositionMs + "ms, mix point " + plan.mixPointMs + "ms");
@@ -830,6 +839,47 @@ public final class AutoMixPatch {
          */
         volatile SongAnalysis song;
         volatile long lastWriteMs;
+        /**
+         * Song position minus the playback head of this track, measured from the player position
+         * while this track plays the current song. A seek (SponsorBlock skips segments) flushes or
+         * recreates the track, which is noticed as a jump and measured again.
+         * Long.MIN_VALUE until measured.
+         */
+        volatile long headOffsetMs = Long.MIN_VALUE;
+        private int offsetSamples;
+
+        long headMs() {
+            return (track.getPlaybackHeadPosition() & 0xFFFFFFFFL) * 1000 / Math.max(1, feed.sampleRate);
+        }
+
+        /**
+         * Main thread.
+         */
+        void onPlayerPosition(long positionMs) {
+            final long offset = positionMs - headMs();
+            final long current = headOffsetMs;
+            if (current == Long.MIN_VALUE || Math.abs(offset - current) > 400) {
+                if (current != Long.MIN_VALUE) {
+                    Logger.printInfo(() -> "AutoMix: song position of track @"
+                            + Integer.toHexString(System.identityHashCode(track)) + " moved by "
+                            + (offset - current) + "ms, seeked");
+                }
+                headOffsetMs = offset;
+                offsetSamples = 1;
+                return;
+            }
+            // The player position is extrapolated between timestamps, so it jitters by a few ms.
+            if (offsetSamples < 20) offsetSamples++;
+            headOffsetMs = current + (offset - current) / offsetSamples;
+        }
+
+        /**
+         * @return Song position of the audio playing now, or -1 if unknown.
+         */
+        long songPositionMs() {
+            final long offset = headOffsetMs;
+            return offset == Long.MIN_VALUE ? -1 : headMs() + offset;
+        }
 
         long reportBlocks;
         double reportPowerSum;

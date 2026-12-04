@@ -127,16 +127,25 @@ public final class TempoMatcher {
      *
      * @return If the tempos are close enough to match.
      */
-    public static boolean start(AudioTrack outgoing, double outBpm, double outBeatOffsetMs,
-                                double inBpm, double inBeatOffsetMs, Crossfade crossfade, boolean verbose) {
+    /**
+     * The tracks count from where they started or were last seeked to, so each has a head
+     * offset: its song position is its playback head plus the offset. Folded into the beat
+     * offsets, since the phase only depends on their difference.
+     *
+     * @param outHeadOffsetMs Song position of the outgoing track at its playback head 0.
+     * @param inHeadOffsetMs  Song position the incoming track started from.
+     */
+    public static boolean start(AudioTrack outgoing, long outHeadOffsetMs, double outBpm, double outBeatOffsetMs,
+                                long inHeadOffsetMs, double inBpm, double inBeatOffsetMs,
+                                Crossfade crossfade, boolean verbose) {
         stop();
         final double[] multiple = new double[1];
         final double speed = baseSpeed(outBpm, inBpm, multiple);
         if (speed == 0) return false;
 
         active = new TempoMatcher(outgoing,
-                60_000.0 / outBpm * multiple[0], outBeatOffsetMs,
-                60_000.0 / inBpm, inBeatOffsetMs,
+                60_000.0 / outBpm * multiple[0], outBeatOffsetMs - outHeadOffsetMs,
+                60_000.0 / inBpm, inBeatOffsetMs - inHeadOffsetMs,
                 speed, 1, 0, crossfade, verbose);
         handler.post(active.tick);
         return true;
@@ -148,8 +157,8 @@ public final class TempoMatcher {
      * @param catchUpMs How long after the start a stronger speed change is allowed.
      * @return If the tempos are close enough to match at the same tempo, not a half or double one.
      */
-    public static boolean startBars(AudioTrack outgoing, double outBpm, double outDownbeatMs,
-                                    double inBpm, double inDownbeatMs, long catchUpMs,
+    public static boolean startBars(AudioTrack outgoing, long outHeadOffsetMs, double outBpm, double outDownbeatMs,
+                                    long inHeadOffsetMs, double inBpm, double inDownbeatMs, long catchUpMs,
                                     Crossfade crossfade, boolean verbose) {
         stop();
         final double[] multiple = new double[1];
@@ -157,8 +166,8 @@ public final class TempoMatcher {
         if (speed == 0 || multiple[0] != 1) return false;
 
         active = new TempoMatcher(outgoing,
-                4 * 60_000.0 / outBpm, outDownbeatMs,
-                4 * 60_000.0 / inBpm, inDownbeatMs,
+                4 * 60_000.0 / outBpm, outDownbeatMs - outHeadOffsetMs,
+                4 * 60_000.0 / inBpm, inDownbeatMs - inHeadOffsetMs,
                 speed, 4, catchUpMs, crossfade, verbose);
         handler.post(active.tick);
         return true;
