@@ -4,10 +4,10 @@ group = "app.morphe"
 
 patches {
     about {
-        name = "YouTube + Music WireGuard preview (unofficial)"
-        description = "Experimental local fork of Morphe Patches; includes opt-in WireGuard proxies for YouTube and YouTube Music"
-        source = "Local source archive; see README-WIREGUARD.md for the upstream revision"
-        author = "Local prototype; upstream contributions by MorpheApp"
+        name = "AutoMix + WireGuard (unofficial)"
+        description = "Morphe Patches v2.2.0 with the unofficial WireGuard proxies by seo-rii and an experimental AutoMix for YouTube Music"
+        source = "https://github.com/hyunzzangood/morphe-patches/tree/automix-wg"
+        author = "hyunzzangood; WireGuard by seo-rii; upstream contributions by MorpheApp"
         contact = "na"
         website = "https://morphe.software"
         license = "GNU General Public License v3.0, with additional GPL section 7 requirements"

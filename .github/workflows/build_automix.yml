@@ -1,0 +1,52 @@
+name: Build AutoMix + WireGuard bundle
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - automix-wg
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      # The WireGuard native build rejects any other Go version.
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.10'
+          cache: false
+
+      # The WireGuard native build rejects any other NDK revision.
+      - name: Install Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "WIREGUARD_GO_BIN=$(command -v go)" >> "$GITHUB_ENV"
+
+      - name: Cache Gradle
+        uses: burrunan/gradle-cache-action@v3
+
+      # buildAndroid adds DEX to the jar in place, so it runs last. It also builds the native libraries.
+      - name: Build Android bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :patches:buildAndroid --no-daemon
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: patches/build/libs
