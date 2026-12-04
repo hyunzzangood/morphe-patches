@@ -26,7 +26,10 @@ public final class AudioSinkHookPatch {
      */
     public static int write(AudioTrack track, ByteBuffer buffer, int sizeInBytes, int writeMode) {
         final int position = buffer.position();
-        final int written = track.write(buffer, sizeInBytes, writeMode);
+        // The bass swap of an AutoMix crossfade writes a filtered copy, readers still get the original.
+        final int written = AutoMixPatch.shouldProcess(track)
+                ? AutoMixPatch.writeWithBassSwap(track, buffer, sizeInBytes, writeMode)
+                : track.write(buffer, sizeInBytes, writeMode);
         if (written <= 0) return written;
 
         AutoMixPatch.onAudioWritten(track, writtenView(buffer, position, written));

@@ -184,7 +184,8 @@ public class Settings extends SharedYouTubeSettings {
 
     // AutoMix
     public static final BooleanSetting AUTOMIX_SMART_CROSSFADE = new BooleanSetting("morphe_music_automix_smart_crossfade", TRUE, true, parent(CROSSFADE_ENABLED));
-    public static final BooleanSetting AUTOMIX_METER = new BooleanSetting("morphe_music_automix_meter", FALSE, true);
+    public static final BooleanSetting AUTOMIX_BASS_SWAP = new BooleanSetting("morphe_music_automix_bass_swap", TRUE, true, parent(CROSSFADE_ENABLED));
+    public static final BooleanSetting AUTOMIX_METER =new BooleanSetting("morphe_music_automix_meter", FALSE, true);
 
     // Miscellaneous
     public static final EnumSetting<ClientType> SPOOF_VIDEO_STREAMS_CLIENT_TYPE = new EnumSetting<>("morphe_spoof_video_streams_client_type", ClientType.TV_SIMPLY, true, parent(SPOOF_VIDEO_STREAMS));

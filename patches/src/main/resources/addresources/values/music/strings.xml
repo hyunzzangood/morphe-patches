@@ -355,6 +355,10 @@ SABR playback (Spoof video streams turned off)"</string>
     <string name="morphe_music_automix_smart_crossfade_summary">"Starts the crossfade at the outro or the trailing silence of a song, with a blend length that fits it
 
 Needs Crossfade. Songs without a quiet ending keep the crossfade duration"</string>
+    <string name="morphe_music_automix_bass_swap_title">AutoMix bass swap</string>
+    <string name="morphe_music_automix_bass_swap_summary">"Swaps the bass of the two songs halfway through the crossfade, so their kick drums and bass lines do not pile up
+
+Needs Crossfade"</string>
     <string name="morphe_music_automix_meter_title">AutoMix audio meter</string>
     <string name="morphe_music_automix_meter_summary">"Shows the audio format and AutoMix decisions as toasts, and writes the loudness to the debug log
 

@@ -1546,6 +1546,7 @@ public class CrossfadePatch {
 
         final long startTime = System.currentTimeMillis();
         final long duration = (durationOverrideMs > 0) ? durationOverrideMs : getCrossfadeDurationMs();
+        AutoMixPatch.onCrossfadeStarted(duration);
 
         logDebug(() -> "Crossfade fade-in started for @" + System.identityHashCode(inPlayer)
                 + ", duration=" + duration + "ms"

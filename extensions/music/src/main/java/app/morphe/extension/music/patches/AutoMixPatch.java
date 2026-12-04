@@ -35,7 +35,11 @@ public final class AutoMixPatch {
 
     private static final boolean METER_ENABLED = Settings.AUTOMIX_METER.get();
     private static final boolean SMART_ENABLED = Settings.AUTOMIX_SMART_CROSSFADE.get();
-    private static final boolean ANALYSIS_ENABLED = METER_ENABLED || SMART_ENABLED;
+    private static final boolean BASS_SWAP_ENABLED = Settings.AUTOMIX_BASS_SWAP.get();
+    /**
+     * Bass swap needs the track tracking of the analysis to tell the outgoing track apart.
+     */
+    private static final boolean ANALYSIS_ENABLED = METER_ENABLED || SMART_ENABLED || BASS_SWAP_ENABLED;
 
     private static final long BLOCK_MS = 100;
     /**
@@ -49,9 +53,10 @@ public final class AutoMixPatch {
      */
     private static final double SILENCE_DBFS = -50.0;
     /**
-     * An outro is at least this much quieter than the song.
+     * An outro is at least this much quieter than the song. Device logs showed quiet outros
+     * 7 to 8 dB below the song, and only the last seconds of a fade-out 10 dB below.
      */
-    private static final double OUTRO_DROP_DB = 10.0;
+    private static final double OUTRO_DROP_DB = 7.0;
 
     /**
      * Less analyzed audio than this, and the song loudness is not trusted.
@@ -63,11 +68,26 @@ public final class AutoMixPatch {
     private static final long SILENCE_WINDOW_MS = 25_000;
     private static final long OUTRO_WINDOW_MS = 15_000;
     private static final long SILENCE_HOLD_MS = 1_000;
-    private static final long OUTRO_HOLD_MS = 1_500;
+    private static final long OUTRO_HOLD_MS = 4_000;
 
     private static final long SILENCE_FADE_MS = 1_500;
     private static final long OUTRO_FADE_MIN_MS = 4_000;
-    private static final long OUTRO_FADE_MAX_MS = 10_000;
+    private static final long OUTRO_FADE_MAX_MS = 12_000;
+
+    /**
+     * Corner of the low shelf that carries kick and bass.
+     */
+    private static final double BASS_SWAP_CORNER_HZ = 150.0;
+    /**
+     * How far the bass of a track is lowered while it is swapped out.
+     */
+    private static final double BASS_SWAP_CUT_DB = -24.0;
+    /**
+     * The swap happens in this part of the crossfade, so each track keeps its bass
+     * while it is the louder one.
+     */
+    private static final double BASS_SWAP_START = 0.35;
+    private static final double BASS_SWAP_END = 0.65;
     /**
      * A smart duration that was never cleared by a finished crossfade expires after this.
      */
@@ -91,6 +111,22 @@ public final class AutoMixPatch {
 
     private static volatile long smartFadeMs;
     private static volatile long smartFadeSetAtMs;
+
+    /**
+     * The track of the song that a crossfade fades out, captured when the next song loads.
+     */
+    private static volatile AudioTrack crossfadeOutgoingTrack;
+    /**
+     * Uptime of the start of the running crossfade, or 0 if none runs.
+     */
+    private static volatile long crossfadeStartMs;
+    private static volatile long crossfadeDurationMs;
+    private static volatile long crossfadeLoadMs;
+    /**
+     * A crossfade that never reported its end stops swapping after this, so no track keeps a cut bass.
+     */
+    private static final long BASS_SWAP_EXPIRY_MS = 30_000;
+    private static final Map<AudioTrack, BassSwapWriter> bassSwapWriters = new ConcurrentHashMap<>();
 
     private AutoMixPatch() {
     }
@@ -136,10 +172,23 @@ public final class AutoMixPatch {
      * @param intoNewPlayer If the song loads into the incoming player of a crossfade.
      */
     public static void onSongLoading(boolean intoNewPlayer) {
+        if (intoNewPlayer) {
+            crossfadeOutgoingTrack = newestTrack;
+            crossfadeLoadMs = SystemClock.uptimeMillis();
+            crossfadeStartMs = 0;
+        }
         if (!ANALYSIS_ENABLED) return;
 
         song = new SongAnalysis();
         awaitingNewTrack = intoNewPlayer;
+    }
+
+    /**
+     * Called by Crossfade when the incoming track starts fading in.
+     */
+    public static void onCrossfadeStarted(long durationMs) {
+        crossfadeDurationMs = Math.max(1, durationMs);
+        crossfadeStartMs = SystemClock.uptimeMillis();
     }
 
     /**
@@ -230,6 +279,185 @@ public final class AutoMixPatch {
      */
     public static void onCrossfadeFinished() {
         smartFadeMs = 0;
+        crossfadeStartMs = 0;
+        crossfadeOutgoingTrack = null;
+    }
+
+    /**
+     * Called by {@link AudioSinkHookPatch} before the audio sink writes to the AudioTrack.
+     *
+     * @return If the audio has to go through {@link #writeWithBassSwap}.
+     */
+    public static boolean shouldProcess(AudioTrack track) {
+        if (!BASS_SWAP_ENABLED) return false;
+        if (crossfadeOutgoingTrack != null) return true;
+        // Finishes writing audio that was already filtered.
+        BassSwapWriter writer = bassSwapWriters.get(track);
+        return writer != null && writer.hasPending();
+    }
+
+    /**
+     * Writes the audio with the bass of the track lowered for the part of the crossfade it is in.
+     * Called instead of {@code AudioTrack.write} and behaves the same: the buffer position
+     * advances by the bytes written.
+     */
+    public static int writeWithBassSwap(AudioTrack track, ByteBuffer buffer, int sizeInBytes, int writeMode) {
+        try {
+            BassSwapWriter writer = bassSwapWriters.get(track);
+            if (writer == null) {
+                if (bassSwapWriters.size() >= 4) bassSwapWriters.clear();
+                writer = new BassSwapWriter(track);
+                bassSwapWriters.put(track, writer);
+            }
+            return writer.write(buffer, sizeInBytes, writeMode, bassGainDb(track));
+        } catch (Exception ex) {
+            Logger.printInfo(() -> "AutoMix bass swap failure", ex);
+            return track.write(buffer, sizeInBytes, writeMode);
+        }
+    }
+
+    /**
+     * Gain of the low shelf for the track, 0 dB outside of a crossfade.
+     */
+    private static double bassGainDb(AudioTrack track) {
+        final AudioTrack outgoing = crossfadeOutgoingTrack;
+        if (outgoing == null) return 0;
+        if (SystemClock.uptimeMillis() - crossfadeLoadMs > BASS_SWAP_EXPIRY_MS) {
+            crossfadeOutgoingTrack = null;
+            return 0;
+        }
+
+        final long start = crossfadeStartMs;
+        // The incoming track can play before its fade-in starts, it is silent then.
+        final double t = start == 0 ? 0
+                : Math.min(1.0, (SystemClock.uptimeMillis() - start) / (double) crossfadeDurationMs);
+        final double swap = smoothstep(BASS_SWAP_START, BASS_SWAP_END, t);
+
+        return track == outgoing
+                ? BASS_SWAP_CUT_DB * swap
+                : BASS_SWAP_CUT_DB * (1.0 - swap);
+    }
+
+    private static double smoothstep(double edge0, double edge1, double x) {
+        final double t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+        return t * t * (3 - 2 * t);
+    }
+
+    /**
+     * Filters the audio of one AudioTrack through a low shelf and writes the filtered copy.
+     * Only used on that track's playback thread.
+     * <p>
+     * The audio sink writes without blocking and passes the unwritten rest of the same buffer
+     * again, so the filtered copy of that rest is kept and written then. Filtering it a second
+     * time would run the filter state over the same samples twice.
+     */
+    private static final class BassSwapWriter {
+        final AudioTrack track;
+        final int encoding;
+        final int channels;
+        final double sampleRate;
+        final boolean supported;
+
+        /**
+         * Filter state per channel: x1, x2, y1, y2.
+         */
+        final double[][] state;
+        ByteBuffer filtered = ByteBuffer.allocateDirect(0);
+        ByteBuffer pendingSource;
+        int pendingSourcePosition = -1;
+
+        BassSwapWriter(AudioTrack track) {
+            this.track = track;
+            this.encoding = track.getAudioFormat();
+            this.channels = Math.max(1, track.getChannelCount());
+            this.sampleRate = track.getSampleRate();
+            this.supported = encoding == AudioFormat.ENCODING_PCM_16BIT
+                    || encoding == AudioFormat.ENCODING_PCM_FLOAT;
+            this.state = new double[channels][4];
+        }
+
+        boolean hasPending() {
+            return pendingSource != null && filtered.hasRemaining();
+        }
+
+        int write(ByteBuffer buffer, int sizeInBytes, int writeMode, double gainDb) {
+            final int position = buffer.position();
+            final boolean continuesPending = buffer == pendingSource
+                    && position == pendingSourcePosition
+                    && filtered.remaining() == sizeInBytes;
+
+            if (!continuesPending) {
+                // Nothing to do at 0 dB, and the filter state only matters while it changes the audio.
+                if (!supported || Math.abs(gainDb) < 0.05) {
+                    pendingSource = null;
+                    resetState();
+                    return track.write(buffer, sizeInBytes, writeMode);
+                }
+                filter(buffer, position, sizeInBytes, gainDb);
+                pendingSource = buffer;
+            }
+
+            final int written = track.write(filtered, filtered.remaining(), writeMode);
+            if (written > 0) {
+                buffer.position(position + written);
+                pendingSourcePosition = position + written;
+            }
+            if (!filtered.hasRemaining()) pendingSource = null;
+            return written;
+        }
+
+        private void resetState() {
+            for (double[] channelState : state) {
+                java.util.Arrays.fill(channelState, 0);
+            }
+        }
+
+        private void filter(ByteBuffer source, int position, int size, double gainDb) {
+            if (filtered.capacity() < size) {
+                filtered = ByteBuffer.allocateDirect(size).order(source.order());
+            }
+            filtered.clear();
+            filtered.order(source.order());
+
+            // RBJ audio EQ cookbook low shelf, shelf slope 1.
+            final double a = Math.pow(10, gainDb / 40);
+            final double w0 = 2 * Math.PI * BASS_SWAP_CORNER_HZ / sampleRate;
+            final double cos = Math.cos(w0);
+            final double alpha = Math.sin(w0) / 2 * Math.sqrt(2);
+            final double sqrtA2Alpha = 2 * Math.sqrt(a) * alpha;
+            final double a0 = (a + 1) + (a - 1) * cos + sqrtA2Alpha;
+            final double b0 = a * ((a + 1) - (a - 1) * cos + sqrtA2Alpha) / a0;
+            final double b1 = 2 * a * ((a - 1) - (a + 1) * cos) / a0;
+            final double b2 = a * ((a + 1) - (a - 1) * cos - sqrtA2Alpha) / a0;
+            final double a1 = -2 * ((a - 1) + (a + 1) * cos) / a0;
+            final double a2 = ((a + 1) + (a - 1) * cos - sqrtA2Alpha) / a0;
+
+            final boolean pcm16 = encoding == AudioFormat.ENCODING_PCM_16BIT;
+            final int bytesPerSample = pcm16 ? 2 : 4;
+            final int end = position + size - (size % (bytesPerSample * channels));
+            int channel = 0;
+            for (int i = position; i < end; i += bytesPerSample) {
+                final double x = pcm16 ? source.getShort(i) / 32768.0 : source.getFloat(i);
+                final double[] s = state[channel];
+                final double y = b0 * x + b1 * s[0] + b2 * s[1] - a1 * s[2] - a2 * s[3];
+                s[1] = s[0];
+                s[0] = x;
+                s[3] = s[2];
+                s[2] = y;
+
+                if (pcm16) {
+                    filtered.putShort((short) Math.max(-32768, Math.min(32767, Math.round(y * 32768.0))));
+                } else {
+                    filtered.putFloat((float) y);
+                }
+                if (++channel == channels) channel = 0;
+            }
+            // A partial frame at the end is passed through unchanged.
+            for (int i = end; i < position + size; i++) {
+                filtered.put(source.get(i));
+            }
+            filtered.flip();
+        }
     }
 
     private static String encodingName(int encoding) {
