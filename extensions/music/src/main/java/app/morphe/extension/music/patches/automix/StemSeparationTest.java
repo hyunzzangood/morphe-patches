@@ -87,7 +87,7 @@ public final class StemSeparationTest {
         final Context context = Utils.getContext();
         if (context != null && !unmetered
                 && new File(new File(context.getFilesDir(), "automix"), "htdemucs.onnx").length() != MODEL_BYTES) {
-            report("connect to Wi-Fi to download the model (304 MB)");
+            report("connect to Wi-Fi, or turn on \"Analyze ahead on mobile data\", to download the model (304 MB)");
             return;
         }
         ranThisProcess = true;

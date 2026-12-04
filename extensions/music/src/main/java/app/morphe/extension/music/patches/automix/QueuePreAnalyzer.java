@@ -269,7 +269,9 @@ public final class QueuePreAnalyzer {
             if (verbose) {
                 Utils.runOnMainThread(() -> Utils.showToastShort("AutoMix: pre-analyzed next song, " + features));
             }
-            if (stemTest) StemSeparationTest.runOnce(file, videoId, isUnmetered());
+            // The model download follows the mobile data setting of the analysis ahead.
+            if (stemTest) StemSeparationTest.runOnce(file, videoId,
+                    isUnmetered() || Settings.AUTOMIX_PREANALYZE_MOBILE_DATA.get());
         } catch (Exception ex) {
             Logger.printInfo(() -> "AutoMix pre-analysis failure: " + videoId, ex);
         } finally {
