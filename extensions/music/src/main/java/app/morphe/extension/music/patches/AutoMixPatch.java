@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import app.morphe.extension.music.patches.automix.FeatureCache;
 import app.morphe.extension.music.patches.automix.SongAnalysis;
 import app.morphe.extension.music.patches.automix.SongFeatures;
+import app.morphe.extension.music.patches.automix.TempoMatcher;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
@@ -51,10 +52,12 @@ public final class AutoMixPatch {
     private static final boolean METER_ENABLED = Settings.AUTOMIX_METER.get();
     private static final boolean SMART_ENABLED = Settings.AUTOMIX_SMART_CROSSFADE.get();
     private static final boolean BASS_SWAP_ENABLED = Settings.AUTOMIX_BASS_SWAP.get();
+    private static final boolean TEMPO_MATCH_ENABLED = Settings.AUTOMIX_TEMPO_MATCH.get();
     /**
      * Bass swap needs the track tracking of the analysis to tell the outgoing track apart.
      */
-    private static final boolean ANALYSIS_ENABLED = METER_ENABLED || SMART_ENABLED || BASS_SWAP_ENABLED;
+    private static final boolean ANALYSIS_ENABLED = METER_ENABLED || SMART_ENABLED || BASS_SWAP_ENABLED
+            || TEMPO_MATCH_ENABLED;
 
     private static final long METER_REPORT_MS = 1000;
     /**
@@ -223,6 +226,92 @@ public final class AutoMixPatch {
     public static void onCrossfadeStarted(long durationMs) {
         crossfadeDurationMs = Math.max(1, durationMs);
         crossfadeStartMs = SystemClock.uptimeMillis();
+        if (TEMPO_MATCH_ENABLED) startTempoMatch();
+    }
+
+    private static final TempoMatcher.Crossfade tempoCrossfade = new TempoMatcher.Crossfade() {
+        @Nullable
+        @Override
+        public AudioTrack incomingTrack() {
+            final Meter meter = newestMeter;
+            return awaitingNewTrack || meter == null ? null : meter.track;
+        }
+
+        @Override
+        public boolean isRunning() {
+            return crossfadeOutgoingTrack != null;
+        }
+    };
+
+    /**
+     * Main thread, when a crossfade starts.
+     */
+    private static void startTempoMatch() {
+        String skipped;
+        try {
+            skipped = tryStartTempoMatch();
+        } catch (Exception ex) {
+            Logger.printInfo(() -> "AutoMix tempo start failure", ex);
+            skipped = "error";
+        }
+        if (skipped == null) return;
+
+        final String message = "AutoMix: tempo not matched, " + skipped;
+        Logger.printInfo(() -> message);
+        if (METER_ENABLED) Utils.showToastShort(message);
+    }
+
+    /**
+     * @return Why the tempo is not matched, or null if matching started.
+     */
+    @Nullable
+    private static String tryStartTempoMatch() {
+        final AudioTrack outgoingTrack = crossfadeOutgoingTrack;
+        final Meter outgoingMeter = outgoingTrack == null ? null : meters.get(outgoingTrack);
+        if (outgoingMeter == null) return "no outgoing track";
+        final SongAnalysis outgoing = outgoingMeter.song;
+        if (!outgoing.hasSongTimeline()) return "the song was seeked or resumed";
+
+        // Outgoing tempo: learned, or estimated from what has played.
+        double outBpm, outBeatMs, outConfidence;
+        final SongFeatures outLearned = FeatureCache.get(outgoing.videoId);
+        if (outLearned != null && outLearned.bpm > 0 && outLearned.bpmConfidence >= TempoMatcher.MIN_CONFIDENCE) {
+            outBpm = outLearned.bpm;
+            outBeatMs = outLearned.beatOffsetMs;
+            outConfidence = outLearned.bpmConfidence;
+        } else {
+            final double[] estimate = outgoing.estimateTempoNow();
+            if (estimate == null) return "no tempo in this song";
+            outBpm = estimate[0];
+            outBeatMs = estimate[1];
+            outConfidence = estimate[2];
+        }
+        if (outConfidence < TempoMatcher.MIN_CONFIDENCE) {
+            return String.format(Locale.US, "unclear tempo of this song (%.0f BPM, conf %.2f)", outBpm, outConfidence);
+        }
+
+        // Incoming tempo: only learned, its audio has barely started.
+        final String incomingId = VideoInformation.getVideoId();
+        if (incomingId.isEmpty() || incomingId.equals(outgoing.videoId)) return "next song unknown";
+        final SongFeatures inLearned = FeatureCache.get(incomingId);
+        if (inLearned == null || inLearned.bpm <= 0) return "next song not learned yet";
+        if (inLearned.bpmConfidence < TempoMatcher.MIN_CONFIDENCE) {
+            return String.format(Locale.US, "unclear tempo of next song (%.0f BPM, conf %.2f)",
+                    inLearned.bpm, inLearned.bpmConfidence);
+        }
+
+        final double outBpmFinal = outBpm;
+        final boolean started = TempoMatcher.start(outgoingTrack, outBpm, outBeatMs,
+                inLearned.bpm, inLearned.beatOffsetMs, tempoCrossfade, METER_ENABLED);
+        if (!started) {
+            return String.format(Locale.US, "tempos too far apart (%.0f and %.0f BPM)", outBpm, inLearned.bpm);
+        }
+
+        final String message = String.format(Locale.US, "AutoMix: matching %.1f BPM to %.1f BPM",
+                inLearned.bpm, outBpmFinal);
+        Logger.printInfo(() -> message);
+        if (METER_ENABLED) Utils.showToastShort(message);
+        return null;
     }
 
     private static void learnAsync(SongAnalysis analysis) {

@@ -156,6 +156,7 @@ public final class SongAnalysis {
      * to map the analysis times to song positions and to notice seeks.
      */
     public void onPlayerPosition(long positionMs, long durationMs, String currentVideoId) {
+        if (videoId.isEmpty() && analyzedMs >= 3000) videoId = currentVideoId;
         if (!freshTrack || timelineBroken) return;
         this.durationMs = durationMs;
 
@@ -257,6 +258,36 @@ public final class SongAnalysis {
 
         return new SongFeatures(nowSec, durationMs, soundStartMs, soundEndMs, outroStartMs,
                 bpm, beatOffsetMs, confidence);
+    }
+
+    /**
+     * If the playback head of this song's track is its song position: it started at the
+     * beginning of the song in a track of its own and was not seeked.
+     */
+    public boolean hasSongTimeline() {
+        return freshTrack && !timelineBroken && timelineOffsetMs != UNSET;
+    }
+
+    /**
+     * Any thread. The tempo of the audio analyzed so far, for a song that has not been learned yet.
+     *
+     * @return bpm, beat offset in ms of song position, confidence. Null if unknown.
+     */
+    @Nullable
+    public double[] estimateTempoNow() {
+        if (!freshTrack || timelineBroken || timelineOffsetMs == UNSET) return null;
+        final float[] strength = onsets;
+        // The latest audio is still buffered, it does not matter for a tempo.
+        final int endHop = Math.min(onsetCount, strength.length) - (int) (2000 / HOP_MS);
+        final int startHop = Math.max((int) (BPM_SKIP_START_MS / HOP_MS),
+                endHop - (int) (BPM_MAX_SPAN_MS / HOP_MS));
+        if (endHop - startHop < BPM_MIN_SPAN_MS / HOP_MS) return null;
+
+        final double[] tempo = estimateTempo(strength, startHop, endHop);
+        if (tempo == null) return null;
+        final double periodMs = 60_000.0 / tempo[0];
+        final double firstBeatMs = (startHop + tempo[1]) * HOP_MS - timelineOffsetMs;
+        return new double[]{tempo[0], ((firstBeatMs % periodMs) + periodMs) % periodMs, tempo[2]};
     }
 
     /**
