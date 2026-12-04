@@ -1585,9 +1585,8 @@ public class CrossfadePatch {
                 float t = Math.min(1.0f, (float) elapsed / duration);
 
                 FadeCurve curve = Settings.CROSSFADE_CURVE.get();
-                float inVol = curve.in(t);
                 final float djVolume = AutoMixPatch.getDjIncomingVolume();
-                if (!Float.isNaN(djVolume)) inVol = djVolume;
+                final float inVol = Float.isNaN(djVolume) ? curve.in(t) : djVolume;
                 currentFadeInVolume = inVol;
 
                 try {
