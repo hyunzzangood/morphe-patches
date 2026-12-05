@@ -6,6 +6,14 @@ on:
     branches:
       - automix-wg
 
+# Publishes the release and points the Morphe source on main at it.
+permissions:
+  contents: write
+
+concurrency:
+  group: automix-bundle
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build
@@ -13,6 +21,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      # Morphe updates a source when the version in its metadata changes.
+      - name: Bundle version
+        run: echo "BUNDLE_VERSION=2.2.0-automix.${{ github.run_number }}" >> "$GITHUB_ENV"
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -43,10 +55,48 @@ jobs:
       - name: Build Android bundle
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew :patches:buildAndroid --no-daemon
+        run: ./gradlew :patches:buildAndroid -Pversion="$BUNDLE_VERSION" --no-daemon
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           archive: false
           path: patches/build/libs
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mpp="$(ls patches/build/libs/*.mpp | head -n 1)"
+          cp "$mpp" "patches-$BUNDLE_VERSION.mpp"
+          git log -1 --pretty=%B > release-notes.md
+          gh release create "v$BUNDLE_VERSION" "patches-$BUNDLE_VERSION.mpp" \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "AutoMix + WireGuard $BUNDLE_VERSION" --notes-file release-notes.md
+          echo "BUNDLE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/v$BUNDLE_VERSION/patches-$BUNDLE_VERSION.mpp" >> "$GITHUB_ENV"
+
+      # Morphe reads patches-bundle.json from the main branch of a GitHub source.
+      # Pushes with this token do not start other workflows, so the release workflow on main stays quiet.
+      - name: Update the Morphe source metadata
+        run: |
+          git fetch --depth 1 origin main
+          git checkout -q -B source-main FETCH_HEAD
+          python3 - <<'EOF'
+          import json, os, subprocess, datetime
+          notes = subprocess.run(["git", "log", "-1", "--pretty=%s", os.environ["GITHUB_SHA"]],
+                                 capture_output=True, text=True).stdout.strip()
+          metadata = {
+              "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+              "description": "AutoMix + WireGuard " + os.environ["BUNDLE_VERSION"] + ": " + notes,
+              "download_url": os.environ["BUNDLE_URL"],
+              "signature_download_url": "",
+              "version": os.environ["BUNDLE_VERSION"],
+          }
+          with open("patches-bundle.json", "w") as f:
+              json.dump(metadata, f, indent=2)
+              f.write("\n")
+          EOF
+          git add patches-bundle.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "chore: AutoMix bundle $BUNDLE_VERSION"
+          git push origin source-main:main
