@@ -149,6 +149,9 @@ public final class OutgoingRide {
                         restoreStartMs != 0 ? " restoring" : ""));
             }
             handler.postDelayed(tick, TICK_MS);
+        } catch (IllegalStateException released) {
+            // The outgoing track was released at the end of the crossfade.
+            finish(false);
         } catch (Exception ex) {
             Logger.printInfo(() -> "AutoMix ride failure", ex);
             finish(false);

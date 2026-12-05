@@ -309,6 +309,7 @@ public class CrossfadePatch {
      * Background throttling can delay the load past 600 ms, so this is kept generous.
      */
     private static final long IDLE_LOAD_FAIL_MS = 2000;
+    private static final long IDLE_LOAD_FAIL_AUTO_ADVANCE_MS = 6000;
 
     /**
      * A dismissal stops playback with the same stopVideo(5) as a skip, and on 9.x it arrives
@@ -1086,7 +1087,9 @@ public class CrossfadePatch {
                     if (state == STATE_IDLE && !pendingLoadIssued) {
                         if (pollIdleStreakStartMs == 0) {
                             pollIdleStreakStartMs = System.currentTimeMillis();
-                        } else if (System.currentTimeMillis() - pollIdleStreakStartMs >= IDLE_LOAD_FAIL_MS) {
+                        } else if (System.currentTimeMillis() - pollIdleStreakStartMs >= (autoAdvanceCrossfadeActive
+                                // The queue goes on: the stream of the next song can take seconds to fetch.
+                                ? IDLE_LOAD_FAIL_AUTO_ADVANCE_MS : IDLE_LOAD_FAIL_MS)) {
                             logInfo(() -> "Pending player stuck IDLE, queue dismissed/ended; "
                                     + "recovering " + dumpState());
                             recoverFailedLoad();
