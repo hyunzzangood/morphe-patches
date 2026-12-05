@@ -102,6 +102,8 @@ public final class SongAnalysis {
     private float[] fullOnsets = new float[16384];
     private volatile int key = -1;
     private volatile double keyConfidence;
+    @Nullable
+    private volatile byte[] vocals;
 
     // Timeline, written on the main thread.
     public volatile String videoId = "";
@@ -175,6 +177,13 @@ public final class SongAnalysis {
     public void setKey(int key, double confidence) {
         this.key = key;
         this.keyConfidence = confidence;
+    }
+
+    /**
+     * Any thread, before {@link #computeFeatures}. The vocal seconds from the decoded audio.
+     */
+    public void setVocals(@Nullable byte[] vocals) {
+        this.vocals = vocals;
     }
 
     /**
@@ -304,7 +313,8 @@ public final class SongAnalysis {
         }
 
         return new SongFeatures(nowSec, durationMs, soundStartMs, soundEndMs, outroStartMs,
-                bpm, beatOffsetMs, confidence, downbeatMs, introEndMs, key, keyConfidence, decoded);
+                bpm, beatOffsetMs, confidence, downbeatMs, introEndMs, key, keyConfidence, decoded,
+                songDb, vocals);
     }
 
     /**

@@ -141,7 +141,7 @@ public final class KeyAnalyzer {
     /**
      * In-place iterative radix-2 FFT. The length must be a power of two.
      */
-    private static void fft(double[] re, double[] im) {
+    static void fft(double[] re, double[] im) {
         final int n = re.length;
         for (int i = 1, j = 0; i < n; i++) {
             int bit = n >> 1;

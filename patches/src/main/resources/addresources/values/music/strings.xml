@@ -355,6 +355,10 @@ SABR playback (Spoof video streams turned off)"</string>
     <string name="morphe_music_automix_dj_transitions_summary">"Mixes like a DJ when both songs were analyzed: the next song comes in on a phrase of the current one with its bars lined up, over 4 to 16 bars, while a three band EQ swaps highs, mids and bass
 
 Shorter blends for songs whose keys clash. Needs Crossfade and the analysis ahead"</string>
+    <string name="morphe_music_automix_effect_transitions_title">AutoMix effect transitions</string>
+    <string name="morphe_music_automix_effect_transitions_summary">"When two songs cannot be beatmatched, the current song leaves on a phrase with an echo, a filtered wash or a vinyl brake and the next one starts on its own beat. A riser builds up to a more energetic song, and a song that starts singing right away drops in on a downbeat instead of over the vocals of the current one"</string>
+    <string name="morphe_music_automix_key_shift_title">AutoMix key shift</string>
+    <string name="morphe_music_automix_key_shift_summary">Bends the pitch of the current song by a semitone over its last bars when its key clashes with the next song, so they blend in tune</string>
     <string name="morphe_music_automix_smart_crossfade_title">AutoMix smart crossfade</string>
     <string name="morphe_music_automix_smart_crossfade_summary">"Starts the crossfade at the outro or the trailing silence of a song, with a blend length that fits it
 

@@ -27,6 +27,8 @@ import java.util.concurrent.Executors;
 
 import app.morphe.extension.music.patches.automix.DjPlan;
 import app.morphe.extension.music.patches.automix.FeatureCache;
+import app.morphe.extension.music.patches.automix.OutgoingRide;
+import app.morphe.extension.music.patches.automix.TransitionFx;
 import app.morphe.extension.music.patches.automix.PcmFeed;
 import app.morphe.extension.music.patches.automix.QueuePreAnalyzer;
 import app.morphe.extension.music.patches.automix.SongAnalysis;
@@ -58,6 +60,8 @@ public final class AutoMixPatch {
     private static final boolean TEMPO_MATCH_ENABLED = Settings.AUTOMIX_TEMPO_MATCH.get();
     private static final boolean PREANALYZE_ENABLED = Settings.AUTOMIX_PREANALYZE.get();
     private static final boolean DJ_ENABLED = Settings.AUTOMIX_DJ_TRANSITIONS.get();
+    private static final boolean EFFECTS_ENABLED = DJ_ENABLED && Settings.AUTOMIX_EFFECT_TRANSITIONS.get();
+    private static final boolean KEY_SHIFT_ENABLED = DJ_ENABLED && Settings.AUTOMIX_KEY_SHIFT.get();
     /**
      * A DJ transition is planned this close to the end of the song.
      */
@@ -70,7 +74,7 @@ public final class AutoMixPatch {
      * Bass swap needs the track tracking of the analysis to tell the outgoing track apart.
      */
     private static final boolean ANALYSIS_ENABLED = METER_ENABLED || SMART_ENABLED || BASS_SWAP_ENABLED
-            || TEMPO_MATCH_ENABLED;
+            || TEMPO_MATCH_ENABLED || DJ_ENABLED;
 
     private static final long METER_REPORT_MS = 1000;
     /**
@@ -221,6 +225,8 @@ public final class AutoMixPatch {
      */
     public static void onSongLoading(boolean intoNewPlayer) {
         final Meter current = newestMeter;
+        // A song that loads without the planned mix, a skip, ends any ride of the outgoing song.
+        if (!intoNewPlayer || !djPlanArmed) OutgoingRide.cancel(true);
         if (intoNewPlayer) {
             crossfadeOutgoingTrack = current == null ? null : current.track;
             crossfadeLoadMs = SystemClock.uptimeMillis();
@@ -263,15 +269,24 @@ public final class AutoMixPatch {
         final DjPlan plan = djPlan;
         if (djPlanArmed && plan != null) {
             djStartMs = crossfadeStartMs;
+            if (plan.style.isEffect()) {
+                // Not beatmatched: the next song plays at its own tempo.
+                Logger.printInfo(() -> "AutoMix: DJ mix started, " + plan.style + " at " + plan.cutAtMs + "ms");
+                return;
+            }
             final AudioTrack outgoingTrack = crossfadeOutgoingTrack;
             final Meter outgoingMeter = outgoingTrack == null ? null : meters.get(outgoingTrack);
-            final boolean locked = outgoingMeter != null && outgoingMeter.headOffsetMs != Long.MIN_VALUE
-                    && TempoMatcher.startBars(outgoingTrack, outgoingMeter.headOffsetMs,
-                    plan.outgoing.bpm, plan.outgoing.downbeatMs,
-                    djIncomingStartPositionMs, plan.incoming.bpm, plan.incoming.downbeatMs,
-                    plan.prerollMs + Math.round(plan.bars * plan.barMs / 4),
-                    tempoCrossfade, METER_ENABLED);
-            Logger.printInfo(() -> "AutoMix: DJ mix started, bars locked=" + locked);
+            final boolean locked = outgoingMeter != null && outgoingMeter.headOffsetMs != Long.MIN_VALUE;
+            if (locked) {
+                TempoMatcher.startBars(outgoingTrack, outgoingMeter.headOffsetMs,
+                        plan.outgoing.bpm, plan.outgoing.downbeatMs,
+                        djIncomingStartPositionMs, plan.incoming.bpm, plan.incoming.downbeatMs,
+                        plan.multiple, plan.incomingSpeed,
+                        plan.prerollMs + Math.round(plan.spanMs / 4.0),
+                        tempoCrossfade, METER_ENABLED);
+            }
+            Logger.printInfo(() -> "AutoMix: DJ mix started, " + plan.style + ", bars locked=" + locked
+                    + ", outgoing ride=" + OutgoingRide.isRiding(plan));
             return;
         }
         if (TEMPO_MATCH_ENABLED) startTempoMatch();
@@ -508,13 +523,36 @@ public final class AutoMixPatch {
 
         final String[] reason = new String[1];
         final DjPlan plan = DjPlan.plan(videoId, current, nextId, next, positionMs, durationMs,
-                DJ_LOAD_LEAD_MS, reason);
+                DJ_LOAD_LEAD_MS, EFFECTS_ENABLED, KEY_SHIFT_ENABLED, reason);
         djPlan = plan;
         djPlanArmed = false;
         if (plan == null) {
+            OutgoingRide.cancel(false);
             Logger.printInfo(() -> "AutoMix: no DJ mix, " + reason[0]);
+            return null;
+        }
+        Logger.printInfo(() -> "AutoMix: planned DJ mix " + plan + ", trigger at " + plan.triggerAtMs + "ms");
+        if (METER_ENABLED) {
+            Logger.printInfo(() -> "AutoMix: vocals of this song " + plan.outgoing.vocalSections()
+                    + ", next song " + plan.incoming.vocalSections());
+        }
+
+        // The outgoing song rides its tempo and pitch by its own song position.
+        final Meter meter = newestMeter;
+        if (plan.rides() && meter != null && !awaitingNewTrack) {
+            OutgoingRide.start(plan, meter.track, new OutgoingRide.Position() {
+                @Override
+                public long songPositionMs() {
+                    return meter.songPositionMs();
+                }
+
+                @Override
+                public boolean isPlaying() {
+                    return meters.get(meter.track) == meter;
+                }
+            }, METER_ENABLED);
         } else {
-            Logger.printInfo(() -> "AutoMix: planned DJ mix " + plan + ", trigger at " + plan.triggerAtMs + "ms");
+            OutgoingRide.cancel(false);
         }
         return plan;
     }
@@ -547,6 +585,7 @@ public final class AutoMixPatch {
         if (failure != null) {
             djPlanArmed = false;
             djPlan = null;
+            OutgoingRide.cancel(false);
             final String message = "AutoMix: DJ mix dropped, " + failure;
             Logger.printInfo(() -> message);
             return -1;
@@ -645,7 +684,7 @@ public final class AutoMixPatch {
      * @return If the audio has to go through {@link #writeWithBassSwap}.
      */
     public static boolean shouldProcess(AudioTrack track) {
-        if (!BASS_SWAP_ENABLED) return false;
+        if (!BASS_SWAP_ENABLED && !DJ_ENABLED) return false;
         if (crossfadeOutgoingTrack != null) return true;
         // Finishes writing audio that was already filtered.
         EqWriter writer = bassSwapWriters.get(track);
@@ -665,7 +704,22 @@ public final class AutoMixPatch {
                 writer = new EqWriter(track);
                 bassSwapWriters.put(track, writer);
             }
-            return writer.write(buffer, sizeInBytes, writeMode, eqGainsDb(track));
+            double[] gains = eqGainsDb(track);
+
+            // The effects of a DJ mix follow the song position of the audio being written.
+            final DjPlan plan = djPlan;
+            DjPlan fxPlan = null;
+            boolean outgoing = false;
+            double positionMs = Double.NaN;
+            if (djPlanArmed && plan != null && plan.style.isEffect() && crossfadeOutgoingTrack != null) {
+                outgoing = track == crossfadeOutgoingTrack;
+                positionMs = writePositionMs(track, outgoing);
+                if (!Double.isNaN(positionMs) && (outgoing || plan.gatesIncoming())) {
+                    fxPlan = plan;
+                    if (outgoing) gains = plan.outgoingEqAt(positionMs);
+                }
+            }
+            return writer.write(buffer, sizeInBytes, writeMode, gains, fxPlan, outgoing, positionMs);
         } catch (Exception ex) {
             Logger.printInfo(() -> "AutoMix bass swap failure", ex);
             return track.write(buffer, sizeInBytes, writeMode);
@@ -693,7 +747,32 @@ public final class AutoMixPatch {
             final double progress = start == 0 ? -1 : plan.progress(SystemClock.uptimeMillis() - start);
             return plan.eqGainsDb(track == outgoing, progress);
         }
+        if (!BASS_SWAP_ENABLED) return FLAT;
         return new double[]{bassGainDb(track, outgoing), 0, 0};
+    }
+
+    /**
+     * Song position of the next audio written to the track, from the frames written so far.
+     *
+     * @return The position, or NaN if unknown.
+     */
+    private static double writePositionMs(AudioTrack track, boolean outgoing) {
+        final Meter meter = meters.get(track);
+        // The meter of a track appears with its first audio, which starts the song.
+        if (meter == null && !outgoing) return djIncomingStartPositionMs;
+        if (meter == null || !meter.supported) return Double.NaN;
+        final int rate = meter.feed.sampleRate;
+        if (!outgoing) {
+            // The incoming track started at the position the plan held it at.
+            return djIncomingStartPositionMs + meter.writtenFrames * 1000.0 / rate;
+        }
+        final long offset = meter.headOffsetMs;
+        if (offset == Long.MIN_VALUE) return Double.NaN;
+        final long head = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+        final long pending = meter.writtenFrames - head;
+        // A flushed track counts its head from 0 again.
+        if (pending < 0 || pending > 3L * rate) meter.writtenFrames = head;
+        return offset + meter.writtenFrames * 1000.0 / rate;
     }
 
     /**
@@ -738,6 +817,8 @@ public final class AutoMixPatch {
         final int channels;
         final boolean supported;
         final ThreeBandEq eq;
+        final TransitionFx fx;
+        double[] samples = new double[0];
 
         ByteBuffer filtered = ByteBuffer.allocateDirect(0);
         ByteBuffer pendingSource;
@@ -749,13 +830,19 @@ public final class AutoMixPatch {
             this.channels = Math.max(1, track.getChannelCount());
             this.supported = PcmFeed.isSupported(encoding);
             this.eq = new ThreeBandEq(track.getSampleRate(), channels);
+            this.fx = new TransitionFx(track.getSampleRate(), channels);
         }
 
         boolean hasPending() {
             return pendingSource != null && filtered.hasRemaining();
         }
 
-        int write(ByteBuffer buffer, int sizeInBytes, int writeMode, double[] gainsDb) {
+        /**
+         * @param fxPlan     The plan whose effects apply to this audio, or null.
+         * @param positionMs Song position of the first frame, for the effects.
+         */
+        int write(ByteBuffer buffer, int sizeInBytes, int writeMode, double[] gainsDb,
+                  @Nullable DjPlan fxPlan, boolean outgoing, double positionMs) {
             final int position = buffer.position();
             final boolean continuesPending = buffer == pendingSource
                     && position == pendingSourcePosition
@@ -764,12 +851,12 @@ public final class AutoMixPatch {
             if (!continuesPending) {
                 eq.setGains(gainsDb);
                 // Nothing to do when flat, and the filter state only matters while it changes the audio.
-                if (!supported || eq.isFlat()) {
+                if (!supported || eq.isFlat() && fxPlan == null) {
                     pendingSource = null;
                     eq.reset();
                     return track.write(buffer, sizeInBytes, writeMode);
                 }
-                filter(buffer, position, sizeInBytes);
+                filter(buffer, position, sizeInBytes, fxPlan, outgoing, positionMs);
                 pendingSource = buffer;
             }
 
@@ -782,7 +869,8 @@ public final class AutoMixPatch {
             return written;
         }
 
-        private void filter(ByteBuffer source, int position, int size) {
+        private void filter(ByteBuffer source, int position, int size,
+                            @Nullable DjPlan fxPlan, boolean outgoing, double positionMs) {
             if (filtered.capacity() < size) {
                 filtered = ByteBuffer.allocateDirect(size).order(source.order());
             }
@@ -792,16 +880,33 @@ public final class AutoMixPatch {
             final boolean pcm16 = encoding == AudioFormat.ENCODING_PCM_16BIT;
             final int bytesPerSample = pcm16 ? 2 : 4;
             final int end = position + size - (size % (bytesPerSample * channels));
+            final int count = (end - position) / bytesPerSample;
+            if (samples.length < count) samples = new double[count];
+
+            final boolean flat = eq.isFlat();
             int channel = 0;
-            for (int i = position; i < end; i += bytesPerSample) {
+            for (int i = position, n = 0; i < end; i += bytesPerSample, n++) {
                 final double x = pcm16 ? source.getShort(i) / 32768.0 : source.getFloat(i);
-                final double y = eq.process(x, channel);
+                samples[n] = flat ? x : eq.process(x, channel);
+                if (++channel == channels) channel = 0;
+            }
+            if (flat) eq.reset();
+
+            if (fxPlan != null) {
+                if (outgoing) {
+                    fx.processOutgoing(samples, count / channels, positionMs, fxPlan);
+                } else {
+                    fx.processIncoming(samples, count / channels, positionMs, fxPlan);
+                }
+            }
+
+            for (int n = 0; n < count; n++) {
+                final double y = samples[n];
                 if (pcm16) {
                     filtered.putShort((short) Math.max(-32768, Math.min(32767, Math.round(y * 32768.0))));
                 } else {
                     filtered.putFloat((float) y);
                 }
-                if (++channel == channels) channel = 0;
             }
             // A partial frame at the end is passed through unchanged.
             for (int i = end; i < position + size; i++) {
@@ -847,6 +952,11 @@ public final class AutoMixPatch {
          */
         volatile long headOffsetMs = Long.MIN_VALUE;
         private int offsetSamples;
+        /**
+         * Frames written to the track. Playback thread.
+         */
+        long writtenFrames;
+        private final int frameBytes;
 
         long headMs() {
             return (track.getPlaybackHeadPosition() & 0xFFFFFFFFL) * 1000 / Math.max(1, feed.sampleRate);
@@ -893,6 +1003,7 @@ public final class AutoMixPatch {
             this.supported = PcmFeed.isSupported(encoding);
             this.feed = new PcmFeed(track.getSampleRate(), track.getChannelCount());
             this.lastWriteMs = SystemClock.uptimeMillis();
+            this.frameBytes = (encoding == AudioFormat.ENCODING_PCM_16BIT ? 2 : 4) * feed.channels;
         }
 
         void announce() {
@@ -908,6 +1019,7 @@ public final class AutoMixPatch {
         void accept(ByteBuffer audio) {
             lastWriteMs = SystemClock.uptimeMillis();
             if (!supported) return;
+            writtenFrames += audio.remaining() / frameBytes;
 
             final SongAnalysis analysis = song;
             reportSong = analysis;

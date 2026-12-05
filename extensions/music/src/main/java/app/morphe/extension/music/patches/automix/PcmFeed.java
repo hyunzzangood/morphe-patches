@@ -60,6 +60,11 @@ public final class PcmFeed {
      */
     @Nullable
     public KeyAnalyzer keyAnalyzer;
+    /**
+     * Receives the first two channels for the vocals, if set.
+     */
+    @Nullable
+    public VocalDetector vocalDetector;
 
     /**
      * Largest sample magnitude since it was last reset by the caller.
@@ -93,6 +98,7 @@ public final class PcmFeed {
         for (int i = pcm.position(); i + frameBytes <= end; i += frameBytes) {
             double sum = 0;
             double sumOfSquares = 0;
+            double left = 0, right = 0;
             for (int c = 0; c < channels; c++) {
                 final int index = i + c * bytesPerSample;
                 final double sample = pcm16 ? pcm.getShort(index) / 32768.0 : pcm.getFloat(index);
@@ -100,7 +106,10 @@ public final class PcmFeed {
                 sumOfSquares += sample * sample;
                 final double magnitude = Math.abs(sample);
                 if (magnitude > peak) peak = magnitude;
+                if (c == 0) left = sample;
+                if (c == 1) right = sample;
             }
+            if (vocalDetector != null) vocalDetector.add(left, channels >= 2 ? right : left);
             addFrame(sum / channels, sumOfSquares, song, listener);
         }
     }

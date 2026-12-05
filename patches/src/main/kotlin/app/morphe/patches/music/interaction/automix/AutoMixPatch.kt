@@ -46,6 +46,8 @@ val autoMixPatch = patch(
     execute {
         PreferenceScreen.PLAYER.addPreferences(
             SwitchPreference("morphe_music_automix_dj_transitions", summary = true),
+            SwitchPreference("morphe_music_automix_effect_transitions", summary = true),
+            SwitchPreference("morphe_music_automix_key_shift", summary = true),
             SwitchPreference("morphe_music_automix_smart_crossfade", summary = true),
             SwitchPreference("morphe_music_automix_bass_swap", summary = true),
             SwitchPreference("morphe_music_automix_tempo_match", summary = true),

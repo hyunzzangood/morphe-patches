@@ -54,7 +54,13 @@ public final class TempoMatcher {
     private static final double CATCH_UP_NUDGE = 0.08;
     private static final long TICK_MS = 50;
     private static final long RESTORE_MS = 4_000;
-    private static final long MAX_RUN_MS = 45_000;
+    /**
+     * A larger stretch returns to normal more slowly, about 1% of speed per 4 seconds,
+     * the way a DJ rides the pitch fader back.
+     */
+    private static final double RESTORE_MS_PER_STRETCH = 400_000;
+    private static final long MAX_RESTORE_MS = 30_000;
+    private static final long MAX_RUN_MS = 150_000;
 
     private static final Handler handler = new Handler(Looper.getMainLooper());
     @Nullable
@@ -75,6 +81,7 @@ public final class TempoMatcher {
      * so a stronger speed change to catch up is not heard.
      */
     private final long catchUpMs;
+    private final long restoreMs;
     private final Crossfade crossfade;
     private final boolean verbose;
     private final long startedMs = SystemClock.uptimeMillis();
@@ -95,6 +102,8 @@ public final class TempoMatcher {
         this.outgoing = outgoing;
         this.beatsPerCycle = beatsPerCycle;
         this.catchUpMs = catchUpMs;
+        this.restoreMs = Math.max(RESTORE_MS, Math.min(MAX_RESTORE_MS,
+                Math.round(Math.abs(baseSpeed - 1) * RESTORE_MS_PER_STRETCH)));
         this.outPeriodMs = outPeriodMs;
         this.outBeatOffsetMs = outBeatOffsetMs;
         this.inPeriodMs = inPeriodMs;
@@ -153,24 +162,27 @@ public final class TempoMatcher {
 
     /**
      * Main thread. Starts matching that locks whole bars, for songs whose downbeats are known.
+     * With a half or double tempo, two bars of the slower song lock against one of the other.
+     * <p>
+     * The phases are compared in song time, so a speed the outgoing track rides to does not
+     * change them, only the speed the incoming track needs, which is given.
      *
+     * @param multiple  Outgoing beats per incoming beat: 1, 2 or 0.5.
+     * @param speed     Incoming speed that matches the outgoing tempo at its current speed.
      * @param catchUpMs How long after the start a stronger speed change is allowed.
-     * @return If the tempos are close enough to match at the same tempo, not a half or double one.
      */
-    public static boolean startBars(AudioTrack outgoing, long outHeadOffsetMs, double outBpm, double outDownbeatMs,
-                                    long inHeadOffsetMs, double inBpm, double inDownbeatMs, long catchUpMs,
-                                    Crossfade crossfade, boolean verbose) {
+    public static void startBars(AudioTrack outgoing, long outHeadOffsetMs, double outBpm, double outDownbeatMs,
+                                 long inHeadOffsetMs, double inBpm, double inDownbeatMs,
+                                 double multiple, double speed, long catchUpMs,
+                                 Crossfade crossfade, boolean verbose) {
         stop();
-        final double[] multiple = new double[1];
-        final double speed = baseSpeed(outBpm, inBpm, multiple);
-        if (speed == 0 || multiple[0] != 1) return false;
-
+        final double outBars = Math.max(1, multiple);
+        final double inBars = Math.max(1, 1 / multiple);
         active = new TempoMatcher(outgoing,
-                4 * 60_000.0 / outBpm, outDownbeatMs - outHeadOffsetMs,
-                4 * 60_000.0 / inBpm, inDownbeatMs - inHeadOffsetMs,
+                outBars * 4 * 60_000.0 / outBpm, outDownbeatMs - outHeadOffsetMs,
+                inBars * 4 * 60_000.0 / inBpm, inDownbeatMs - inHeadOffsetMs,
                 speed, 4, catchUpMs, crossfade, verbose);
         handler.post(active.tick);
-        return true;
     }
 
     /**
@@ -240,7 +252,7 @@ public final class TempoMatcher {
             final double target;
             double error = 0;
             if (restoreStartMs != 0) {
-                final double t = Math.min(1, (now - restoreStartMs) / (double) RESTORE_MS);
+                final double t = Math.min(1, (now - restoreStartMs) / (double) restoreMs);
                 target = restoreFromSpeed + (1.0 - restoreFromSpeed) * t;
                 if (t >= 1) {
                     setSpeed(in, 1.0);

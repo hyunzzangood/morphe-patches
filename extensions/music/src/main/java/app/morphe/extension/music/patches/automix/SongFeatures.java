@@ -15,7 +15,7 @@ import java.util.Locale;
  * 0 means unknown unless noted.
  */
 public final class SongFeatures {
-    private static final String FORMAT_VERSION = "2";
+    private static final String FORMAT_VERSION = "3";
     private static final String[] PITCH_CLASSES =
             {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 
@@ -60,10 +60,27 @@ public final class SongFeatures {
      * played can be off by the audio buffer, so its beat grid is not trusted for bar alignment.
      */
     public final boolean decoded;
+    /**
+     * Mean loudness of the non-silent audio in dBFS, NaN if unknown.
+     */
+    public final double loudnessDb;
+    /**
+     * One bit per second of the song, set where a voice sings. Null if unknown.
+     */
+    @Nullable
+    public final byte[] vocals;
 
     public SongFeatures(long savedAtSec, long durationMs, long soundStartMs, long soundEndMs,
                         long outroStartMs, double bpm, long beatOffsetMs, double bpmConfidence,
                         long downbeatMs, long introEndMs, int key, double keyConfidence, boolean decoded) {
+        this(savedAtSec, durationMs, soundStartMs, soundEndMs, outroStartMs, bpm, beatOffsetMs, bpmConfidence,
+                downbeatMs, introEndMs, key, keyConfidence, decoded, Double.NaN, null);
+    }
+
+    public SongFeatures(long savedAtSec, long durationMs, long soundStartMs, long soundEndMs,
+                        long outroStartMs, double bpm, long beatOffsetMs, double bpmConfidence,
+                        long downbeatMs, long introEndMs, int key, double keyConfidence, boolean decoded,
+                        double loudnessDb, @Nullable byte[] vocals) {
         this.savedAtSec = savedAtSec;
         this.durationMs = durationMs;
         this.soundStartMs = soundStartMs;
@@ -77,6 +94,8 @@ public final class SongFeatures {
         this.key = key;
         this.keyConfidence = keyConfidence;
         this.decoded = decoded;
+        this.loudnessDb = loudnessDb;
+        this.vocals = vocals;
     }
 
     /**
@@ -103,7 +122,9 @@ public final class SongFeatures {
                 keepOlderGrid || introEndMs < 0 ? older.introEndMs : introEndMs,
                 key < 0 || keepOlderGrid && older.key >= 0 ? older.key : key,
                 key < 0 || keepOlderGrid && older.key >= 0 ? older.keyConfidence : keyConfidence,
-                decoded || older.decoded
+                decoded || older.decoded,
+                Double.isNaN(loudnessDb) || keepOlderGrid && !Double.isNaN(older.loudnessDb) ? older.loudnessDb : loudnessDb,
+                vocals == null || keepOlderGrid && older.vocals != null ? older.vocals : vocals
         );
     }
 
@@ -129,16 +150,110 @@ public final class SongFeatures {
         return distance == 1 || distance == 11;
     }
 
+    /**
+     * The key moved by a number of semitones.
+     */
+    public static int transpose(int key, int semitones) {
+        if (key < 0) return key;
+        final int pitchClass = (((key % 12) + semitones) % 12 + 12) % 12;
+        return pitchClass + (key >= 12 ? 12 : 0);
+    }
+
+    /**
+     * How energetic the song feels, for comparing two songs: its loudness, raised for a fast
+     * tempo and lowered for a song without a clear beat. NaN if the loudness is unknown.
+     */
+    public double energy() {
+        if (Double.isNaN(loudnessDb)) return Double.NaN;
+        double energy = loudnessDb;
+        if (bpm > 0) energy += 4 * Math.log(bpm / 120.0) / Math.log(2);
+        if (bpmConfidence < TempoMatcher.MIN_CONFIDENCE) energy -= 3;
+        return energy;
+    }
+
+    public boolean knowsVocals() {
+        return vocals != null;
+    }
+
+    private boolean vocalSecond(int second) {
+        final byte[] bits = vocals;
+        if (bits == null || second < 0 || second >= bits.length * 8) return false;
+        return (bits[second >> 3] & (1 << (second & 7))) != 0;
+    }
+
+    /**
+     * If a voice sings anywhere between the two song positions. False if unknown.
+     */
+    public boolean vocalIn(long fromMs, long toMs) {
+        if (vocals == null) return false;
+        for (long second = Math.max(0, fromMs / 1000); second * 1000 < toMs; second++) {
+            if (vocalSecond((int) second)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Song position of the first second with a voice at or after a position, or -1 if none or unknown.
+     */
+    public long firstVocalFrom(long fromMs) {
+        final byte[] bits = vocals;
+        if (bits == null) return -1;
+        for (int second = (int) Math.max(0, fromMs / 1000); second < bits.length * 8; second++) {
+            if (vocalSecond(second)) return Math.max(fromMs, second * 1000L);
+        }
+        return -1;
+    }
+
+    /**
+     * Vocal sections as text, for the log.
+     */
+    public String vocalSections() {
+        final byte[] bits = vocals;
+        if (bits == null) return "unknown";
+        final StringBuilder text = new StringBuilder();
+        int start = -1;
+        for (int second = 0; second <= bits.length * 8; second++) {
+            final boolean on = second < bits.length * 8 && vocalSecond(second);
+            if (on && start < 0) start = second;
+            if (!on && start >= 0) {
+                if (text.length() > 0) text.append(',');
+                text.append(start).append('-').append(second).append('s');
+                start = -1;
+            }
+        }
+        return text.length() == 0 ? "none" : text.toString();
+    }
+
+    private static String vocalsToHex(@Nullable byte[] bits) {
+        if (bits == null) return "-";
+        if (bits.length == 0) return "0";
+        final StringBuilder hex = new StringBuilder(bits.length * 2);
+        for (byte b : bits) hex.append(String.format(Locale.US, "%02x", b & 0xff));
+        return hex.toString();
+    }
+
+    @Nullable
+    private static byte[] vocalsFromHex(String hex) {
+        if (hex.equals("-")) return null;
+        if (hex.equals("0")) return new byte[0];
+        final byte[] bits = new byte[hex.length() / 2];
+        for (int i = 0; i < bits.length; i++) {
+            bits[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+        }
+        return bits;
+    }
+
     public static String keyName(int key) {
         if (key < 0) return "?";
         return PITCH_CLASSES[key % 12] + (key >= 12 ? "m" : "") + " (" + camelotNumber(key) + (key >= 12 ? "A" : "B") + ")";
     }
 
     String serialize() {
-        return String.format(Locale.US, "%s;%d;%d;%d;%d;%d;%.2f;%d;%.3f;%d;%d;%d;%.3f;%d",
+        return String.format(Locale.US, "%s;%d;%d;%d;%d;%d;%.2f;%d;%.3f;%d;%d;%d;%.3f;%d;%.2f;%s",
                 FORMAT_VERSION, savedAtSec, durationMs, soundStartMs, soundEndMs,
                 outroStartMs, bpm, beatOffsetMs, bpmConfidence,
-                downbeatMs, introEndMs, key, keyConfidence, decoded ? 1 : 0);
+                downbeatMs, introEndMs, key, keyConfidence, decoded ? 1 : 0,
+                Double.isNaN(loudnessDb) ? -999.0 : loudnessDb, vocalsToHex(vocals));
     }
 
     @Nullable
@@ -147,8 +262,10 @@ public final class SongFeatures {
         try {
             String[] parts = value.split(";");
             final boolean v1 = parts.length == 9 && "1".equals(parts[0]);
-            final boolean v2 = parts.length == 14 && FORMAT_VERSION.equals(parts[0]);
+            final boolean v3 = parts.length == 16 && FORMAT_VERSION.equals(parts[0]);
+            final boolean v2 = v3 || parts.length == 14 && "2".equals(parts[0]);
             if (!v1 && !v2) return null;
+            final double loudness = v3 ? Double.parseDouble(parts[14]) : -999.0;
             return new SongFeatures(
                     Long.parseLong(parts[1]),
                     Long.parseLong(parts[2]),
@@ -162,9 +279,11 @@ public final class SongFeatures {
                     v2 ? Long.parseLong(parts[10]) : -1,
                     v2 ? Integer.parseInt(parts[11]) : -1,
                     v2 ? Double.parseDouble(parts[12]) : 0,
-                    v2 && "1".equals(parts[13])
+                    v2 && "1".equals(parts[13]),
+                    loudness <= -998 ? Double.NaN : loudness,
+                    v3 ? vocalsFromHex(parts[15]) : null
             );
-        } catch (NumberFormatException ex) {
+        } catch (NumberFormatException | StringIndexOutOfBoundsException ex) {
             return null;
         }
     }
@@ -172,14 +291,14 @@ public final class SongFeatures {
     @Override
     public String toString() {
         return String.format(Locale.US,
-                "dur=%.1fs start=%.1fs end=%s outro=%s intro=%s bpm=%.1f (conf %.2f) downbeat=%s key=%s%s",
+                "dur=%.1fs start=%.1fs end=%s outro=%s intro=%s bpm=%.1f (conf %.2f) downbeat=%s key=%s loud=%.1fdB vocals=%s%s",
                 durationMs / 1000.0, soundStartMs / 1000.0,
                 soundEndMs > 0 ? String.format(Locale.US, "%.1fs", soundEndMs / 1000.0) : "?",
                 outroStartMs > 0 ? String.format(Locale.US, "%.1fs", outroStartMs / 1000.0) : "none",
                 introEndMs >= 0 ? String.format(Locale.US, "%.1fs", introEndMs / 1000.0) : "?",
                 bpm, bpmConfidence,
                 downbeatMs >= 0 ? downbeatMs + "ms" : "?",
-                keyName(key),
+                keyName(key), loudnessDb, vocalSections(),
                 decoded ? " [decoded]" : "");
     }
 }
