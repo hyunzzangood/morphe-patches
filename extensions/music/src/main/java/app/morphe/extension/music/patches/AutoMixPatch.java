@@ -411,7 +411,9 @@ public final class AutoMixPatch {
     @Nullable
     private static SongFeatures learnedFeatures(String videoId, long durationMs) {
         // Analysis ahead of time can store the features after the first look.
-        if (!videoId.equals(cachedVideoId) || cachedFeatures == null || !cachedFeatures.decoded) {
+        // An older analysis without loudness and vocals is analyzed again, so it is read again too.
+        if (!videoId.equals(cachedVideoId) || cachedFeatures == null || !cachedFeatures.decoded
+                || Double.isNaN(cachedFeatures.loudnessDb)) {
             cachedVideoId = videoId;
             cachedFeatures = FeatureCache.get(videoId);
         }
@@ -507,6 +509,14 @@ public final class AutoMixPatch {
     }
 
     /**
+     * How complete the analysis of a song is, so a plan is made again when it improves.
+     */
+    private static String analysisState(@Nullable SongFeatures features) {
+        if (features == null || !features.decoded) return "-";
+        return Double.isNaN(features.loudnessDb) ? "+" : "*";
+    }
+
+    /**
      * Plans the transition to the next song of the queue, once per pair of songs.
      */
     @Nullable
@@ -517,7 +527,7 @@ public final class AutoMixPatch {
         final String key = videoId + ">" + nextId;
         final SongFeatures next = FeatureCache.get(nextId);
         // Planned again once the next song is analyzed.
-        final String planKey = key + (next != null && next.decoded ? "+" : "-") + (current != null && current.decoded ? "+" : "-");
+        final String planKey = key + analysisState(next) + analysisState(current);
         if (planKey.equals(djPlanKey)) return djPlan;
         djPlanKey = planKey;
 

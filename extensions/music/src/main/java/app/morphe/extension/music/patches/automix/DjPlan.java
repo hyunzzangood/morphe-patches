@@ -55,7 +55,11 @@ public final class DjPlan {
         CUT,
         ECHO_OUT,
         WASH_OUT,
-        BRAKE;
+        BRAKE,
+        /**
+         * The outgoing song sings until its end, so it ends by itself and the next song follows.
+         */
+        PLAY_OUT;
 
         public boolean isEffect() {
             return ordinal() >= CUT.ordinal();
@@ -70,6 +74,7 @@ public final class DjPlan {
                 case ECHO_OUT -> "echo out";
                 case WASH_OUT -> "wash out";
                 case BRAKE -> "brake";
+                case PLAY_OUT -> "play out";
             };
         }
     }
@@ -93,6 +98,10 @@ public final class DjPlan {
     private static final int BEND_BARS = 8;
     private static final double GATE_MS = 15;
     private static final double DRY_CUT_MS = 5;
+    /**
+     * The next song starts this much before the sound of a song that plays out ends.
+     */
+    private static final long PLAY_OUT_OVERLAP_MS = 250;
 
     public final String outgoingVideoId;
     public final String incomingVideoId;
@@ -420,7 +429,13 @@ public final class DjPlan {
                                      @Nullable Style forced, String why, double energyDelta, String[] reasonOut) {
         final double barMs = 4 * 60_000.0 / outgoing.bpm;
         final double beatMs = barMs / 4;
-        final long anchor = usable(incoming) ? incoming.downbeatMs : Math.max(0, incoming.soundStartMs);
+        // A song that opens with a voice, a spoken intro, starts from its first sound: its first
+        // beat can come after the first words, or be no beat at all.
+        final long firstVoice = incoming.firstVocalFrom(0);
+        final boolean opensWithVoice = firstVoice >= 0
+                && firstVoice < Math.max(incoming.downbeatMs, incoming.soundStartMs) + 2000;
+        final long anchor = usable(incoming) && !opensWithVoice
+                ? incoming.downbeatMs : Math.max(0, incoming.soundStartMs);
         final long preroll = anchor;
 
         final Style style;
@@ -475,48 +490,44 @@ public final class DjPlan {
         final long soundEnd = outgoing.soundEndMs > 0 ? outgoing.soundEndMs : durationMs;
         final long playsUntil = Math.min(durationMs, outgoing.durationMs > 0 ? outgoing.durationMs : durationMs) - 300;
 
-        // Cut points on the grid of phrases, then of 4 bars, then of bars.
-        List<Long> candidates = new ArrayList<>();
-        for (int gridBars : new int[]{8, 4, 1}) {
-            final double gridMs = gridBars * barMs;
-            for (long k = (long) Math.floor((soundEnd - beatMs - outgoing.downbeatMs) / gridMs); k >= 0; k--) {
-                final long cut = Math.round(outgoing.downbeatMs + k * gridMs);
-                final long start = startOf(cut, gapMs, preroll);
-                if (Math.min(start, Math.round(cut - d.fxLeadMs)) - loadLeadMs < positionMs + 500) break;
-                if (cut + d.tailMs > playsUntil) continue;
-                candidates.add(cut);
-            }
-            if (!candidates.isEmpty()) break;
+        // Every downbeat where the cut and its tail still fit, latest first.
+        final List<Long> candidates = new ArrayList<>();
+        for (long k = (long) Math.floor((soundEnd - beatMs - outgoing.downbeatMs) / barMs); k >= 0; k--) {
+            final long cut = Math.round(outgoing.downbeatMs + k * barMs);
+            final long start = startOf(cut, gapMs, preroll);
+            if (Math.min(start, Math.round(cut - d.fxLeadMs)) - loadLeadMs < positionMs + 500) break;
+            if (cut + d.tailMs > playsUntil) continue;
+            candidates.add(cut);
         }
-        if (candidates.isEmpty()) {
+
+        Long chosen;
+        String placement = "";
+        final long lastVoice = outgoing.lastVocalEnd();
+        if (lastVoice > 0) {
+            // After the last sung line, on the first phrase, 4 bars or bar that follows it.
+            chosen = firstOnGrid(candidates, lastVoice, outgoing.downbeatMs, barMs);
+            if (chosen == null) {
+                // It sings until its end: cutting would drop its last line.
+                return planPlayOut(outgoingVideoId, outgoing, incomingVideoId, incoming, positionMs, loadLeadMs,
+                        why, energyDelta, anchor, soundEnd, playsUntil, beatMs, barMs, reasonOut);
+            }
+            placement = ", after its last line";
+        } else {
+            // A quiet outro is where a DJ mixes out, otherwise the last phrase.
+            chosen = lastOnGrid(candidates, outgoing.outroStartMs > 0 ? Math.round(outgoing.outroStartMs + barMs) : Long.MAX_VALUE,
+                    outgoing.downbeatMs, barMs);
+            if (chosen == null) chosen = lastOnGrid(candidates, Long.MAX_VALUE, outgoing.downbeatMs, barMs);
+        }
+        if (chosen == null) {
             reasonOut[0] = why + ", and no phrase left to mix out on";
             return null;
         }
-        int preferred = 0;
-        if (outgoing.outroStartMs > 0) {
-            for (int i = 0; i < candidates.size(); i++) {
-                if (candidates.get(i) <= outgoing.outroStartMs + barMs) {
-                    preferred = i;
-                    break;
-                }
-            }
-        }
-        // Not in the middle of a sung line.
-        if (outgoing.knowsVocals()) {
-            for (int i = preferred; i < Math.min(candidates.size(), preferred + 3); i++) {
-                final long cut = candidates.get(i);
-                if (!outgoing.vocalIn(cut, cut + 1000)) {
-                    preferred = i;
-                    break;
-                }
-            }
-        }
-        final long cut = candidates.get(preferred);
+        final long cut = chosen;
         final long start = startOf(cut, gapMs, preroll);
         final long anchorAt = start + preroll;
 
         d.why = why + (Math.abs(energyDelta) >= 0.05 ? String.format(Locale.US, ", energy %+.1f", energyDelta) : "")
-                + (riser ? ", riser" : "");
+                + (riser ? ", riser" : "") + placement + (opensWithVoice ? ", next song opens with a voice" : "");
         d.barMs = barMs;
         d.mixPointMs = anchorAt;
         d.incomingAnchorMs = anchor;
@@ -529,6 +540,70 @@ public final class DjPlan {
         d.keysCompatible = SongFeatures.keysCompatible(outgoing.key, incoming.key);
         d.energyDelta = energyDelta;
         d.triggerAtMs = Math.min(start, Math.round(cut - d.fxLeadMs)) - loadLeadMs;
+        return new DjPlan(outgoingVideoId, incomingVideoId, outgoing, incoming, d);
+    }
+
+    private static boolean onGrid(long cut, long downbeatMs, double barMs, int gridBars) {
+        return Math.round((cut - downbeatMs) / barMs) % gridBars == 0;
+    }
+
+    /**
+     * The earliest candidate at or after a position, on the grid of phrases, else of 4 bars, else any bar.
+     */
+    @Nullable
+    private static Long firstOnGrid(List<Long> candidates, long fromMs, long downbeatMs, double barMs) {
+        for (int grid : new int[]{8, 4, 1}) {
+            Long best = null;
+            for (long cut : candidates) {
+                if (cut >= fromMs && onGrid(cut, downbeatMs, barMs, grid) && (best == null || cut < best)) best = cut;
+            }
+            if (best != null) return best;
+        }
+        return null;
+    }
+
+    /**
+     * The latest candidate at or before a position, on the grid of phrases, else of 4 bars, else any bar.
+     */
+    @Nullable
+    private static Long lastOnGrid(List<Long> candidates, long untilMs, long downbeatMs, double barMs) {
+        for (int grid : new int[]{8, 4, 1}) {
+            for (long cut : candidates) {
+                if (cut <= untilMs && onGrid(cut, downbeatMs, barMs, grid)) return cut;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The outgoing song ends by itself, and the next song starts as its sound ends.
+     */
+    @Nullable
+    private static DjPlan planPlayOut(String outgoingVideoId, SongFeatures outgoing,
+                                      String incomingVideoId, SongFeatures incoming,
+                                      long positionMs, long loadLeadMs, String why, double energyDelta,
+                                      long anchor, long soundEnd, long playsUntil, double beatMs, double barMs,
+                                      String[] reasonOut) {
+        final long end = Math.min(soundEnd, playsUntil);
+        final long start = end - PLAY_OUT_OVERLAP_MS;
+        if (start - loadLeadMs < positionMs + 500) {
+            reasonOut[0] = why + ", and too late to play the song out";
+            return null;
+        }
+        final Draft d = new Draft();
+        d.style = Style.PLAY_OUT;
+        d.why = why + ", this song sings until its end";
+        d.barMs = barMs;
+        d.mixPointMs = start + anchor;
+        d.incomingAnchorMs = anchor;
+        d.prerollMs = anchor;
+        d.spanMs = Math.max(Math.round(beatMs), end - d.mixPointMs);
+        d.cutAtMs = end;
+        d.rideStartMs = d.mixPointMs;
+        d.bendStartMs = d.mixPointMs;
+        d.keysCompatible = SongFeatures.keysCompatible(outgoing.key, incoming.key);
+        d.energyDelta = energyDelta;
+        d.triggerAtMs = start - loadLeadMs;
         return new DjPlan(outgoingVideoId, incomingVideoId, outgoing, incoming, d);
     }
 

@@ -205,6 +205,18 @@ public final class SongFeatures {
     }
 
     /**
+     * Song position where the last voice of the song ends, or -1 if none or unknown.
+     */
+    public long lastVocalEnd() {
+        final byte[] bits = vocals;
+        if (bits == null) return -1;
+        for (int second = bits.length * 8 - 1; second >= 0; second--) {
+            if (vocalSecond(second)) return (second + 1) * 1000L;
+        }
+        return -1;
+    }
+
+    /**
      * Vocal sections as text, for the log.
      */
     public String vocalSections() {
